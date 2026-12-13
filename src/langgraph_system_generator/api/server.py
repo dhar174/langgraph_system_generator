@@ -53,6 +53,7 @@ from langgraph_system_generator.qa.outcomes import (
     SupportedGenerationOutcome,
     read_generation_outcome,
 )
+from langgraph_system_generator.utils.config import settings
 from langgraph_system_generator.utils.credential_redaction import (
     _sanitize_text_credentials,
 )
@@ -64,6 +65,7 @@ from langgraph_system_generator.utils.generation_options import (
 )
 from langgraph_system_generator.utils.llm_endpoint_security import authorize_endpoint
 from langgraph_system_generator.utils.logging_utils import configure_logging_from_env
+from langgraph_system_generator.utils.model_compatibility import resolve_live_model
 from langgraph_system_generator.utils.optional_deps import OptionalDependencyError
 
 logger = logging.getLogger(__name__)
@@ -726,6 +728,11 @@ def _validate_advanced_options(
     try:
         binding = authorize_endpoint(request.custom_endpoint or None, "hosted")
         if request.mode == "live":
+            normalized_model = resolve_live_model(
+                normalized_model,
+                default_model=settings.default_model,
+                provider_id=binding.provider_id,
+            )
             binding.credential()
         if normalized_custom_endpoint:
             normalized_custom_endpoint = binding.base_url

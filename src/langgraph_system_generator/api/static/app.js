@@ -78,6 +78,7 @@ const tempValue = document.getElementById('tempValue');
 const modelSelect = document.getElementById('model');
 const customEndpointGroup = document.getElementById('customEndpointGroup');
 const customModelInput = document.getElementById('customModel');
+const customEndpointInput = document.getElementById('customEndpoint');
 
 // Theme toggle
 const themeToggle = document.getElementById('themeToggle');
@@ -118,15 +119,11 @@ temperatureSlider.addEventListener('input', (e) => {
 
 // Model selection - show/hide custom endpoint field
 modelSelect.addEventListener('change', (e) => {
-    if (e.target.value === 'custom') {
-        customEndpointGroup.style.display = 'block';
-        document.getElementById('customEndpoint').required = true;
-        customModelInput.required = true;
-    } else {
-        customEndpointGroup.style.display = 'none';
-        document.getElementById('customEndpoint').required = false;
-        customModelInput.required = false;
-    }
+    const showModelOverride = e.target.value === 'custom';
+    customEndpointGroup.style.display = showModelOverride ? 'block' : 'none';
+    customModelInput.required = showModelOverride;
+    customModelInput.disabled = !showModelOverride;
+    customEndpointInput.disabled = !showModelOverride;
 });
 
 // Sync HTML attributes with JavaScript constants on page load
@@ -1290,31 +1287,13 @@ function rerunFromHistory(entry) {
     document.getElementById('mode').value = data.mode || 'stub';
     document.getElementById('outputDir').value = data.output_dir || './output/web_generated';
     
-    if (data.model) {
-        const modelSelectElement = document.getElementById('model');
-        const optionExists = Array.from(modelSelectElement.options).some((option) => option.value === data.model);
-        const hasCustomEndpoint = Boolean(data.custom_endpoint);
-
-        if (optionExists) {
-            modelSelectElement.value = data.model;
-        } else if (hasCustomEndpoint) {
-            modelSelectElement.value = 'custom';
-        } else {
-            const explicitModelOption = new Option(data.model, data.model);
-            modelSelectElement.add(explicitModelOption);
-            modelSelectElement.value = data.model;
-        }
-
-        modelSelectElement.dispatchEvent(new Event('change'));
-
-        if (!optionExists && hasCustomEndpoint && customModelInput) {
-            customModelInput.value = data.model;
-        }
-    }
-    
-    if (data.custom_endpoint) {
-        document.getElementById('customEndpoint').value = data.custom_endpoint;
-    }
+    const savedModel = data.model || '';
+    const listedModel = Array.from(modelSelect.options).some((option) => option.value === savedModel);
+    const useModelOverride = Boolean(data.custom_endpoint) || !listedModel;
+    modelSelect.value = useModelOverride ? 'custom' : savedModel;
+    customModelInput.value = useModelOverride ? savedModel : '';
+    customEndpointInput.value = data.custom_endpoint || '';
+    modelSelect.dispatchEvent(new Event('change'));
     
     if (data.temperature !== undefined) {
         const tempSlider = document.getElementById('temperature');
