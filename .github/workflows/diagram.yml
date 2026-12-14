@@ -47,8 +47,24 @@ jobs:
           commit_message: "Repo visualization diagram"
           should_push: false
 
+      - name: Compare generated diagram
+        id: diagram-diff
+        shell: bash
+        run: |
+          baseline="$(git ls-tree --name-only HEAD -- diagram.svg)"
+          if [[ -z "$baseline" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            result="$(git show HEAD:diagram.svg | python3 scripts/compare_diagram_svg.py diagram.svg)"
+            echo "$result" >> "$GITHUB_OUTPUT"
+            if [[ "$result" == "changed=false" ]]; then
+              echo "::notice::Skipping diagram PR publication because the SVG has no meaningful changes."
+            fi
+          fi
+
       - name: Check diagram PR token
         id: diagram-token
+        if: steps.diagram-diff.outputs.changed == 'true'
         shell: bash
         env:
           DIAGRAM_PR_TOKEN: ${{ secrets.DIAGRAM_PR_TOKEN }}
