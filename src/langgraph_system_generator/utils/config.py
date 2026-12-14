@@ -21,7 +21,7 @@ class ModelConfig(BaseModel):
 
     model: str = Field(
         default=DEFAULT_MODEL,
-        description="LLM model identifier (e.g., gpt-6-luna, gpt-5-mini, gpt-4)",
+        description="LLM model identifier (e.g., gpt-6-luna or gpt-5.2)",
     )
     temperature: float = Field(
         default=0.7,

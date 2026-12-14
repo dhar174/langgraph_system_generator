@@ -13,6 +13,7 @@ clicking the button actually changes panel visibility at runtime.
 from pathlib import Path
 
 from bs4 import BeautifulSoup
+from langgraph_system_generator.utils.model_compatibility import RETIRED_OPENAI_MODELS
 
 
 def test_advanced_options_html_structure():
@@ -67,15 +68,15 @@ def test_advanced_options_html_structure():
         option.get("value"): option.get_text(" ", strip=True)
         for option in model_select.find_all("option")
     }
-    assert model_options[""] == "Default (gpt-6-luna)"
+    assert model_options[""] == "Server default"
+    assert RETIRED_OPENAI_MODELS.isdisjoint(model_options)
     expected_openai_models = {
-        "gpt-6-luna": "GPT-6 Luna (Default, low reasoning)",
+        "gpt-6-luna": "GPT-6 Luna (Low reasoning)",
         "gpt-5.5": "GPT-5.5 (Latest flagship)",
         "gpt-5.4": "GPT-5.4 (Current balanced)",
         "gpt-5.4-mini": "GPT-5.4 Mini (Current cost-effective)",
         "gpt-5.4-nano": "GPT-5.4 Nano (Current fastest)",
         "gpt-5.2": "GPT-5.2 (Previous flagship)",
-        "gpt-5.2-chat-latest": "GPT-5.2 Chat Latest",
     }
     for value, label in expected_openai_models.items():
         assert model_options.get(value) == label, f"Missing current model option: {value}"
@@ -146,12 +147,12 @@ def test_advanced_options_javascript():
         "Missing change event listener for model select"
     assert "customEndpointGroup.style.display" in content, \
         "Missing logic to show/hide custom endpoint group"
-    assert "customModelInput.required = true" in content, \
+    assert "customModelInput.required = showModelOverride" in content, \
         "Missing logic to require a custom model identifier"
-    assert "const hasCustomEndpoint = Boolean(data.custom_endpoint);" in content, \
-        "Missing rerun logic to distinguish explicit model overrides from custom endpoints"
-    assert "const explicitModelOption = new Option(data.model, data.model);" in content, \
-        "Missing rerun logic to add explicit model overrides back into the model select"
+    assert "const savedModel = data.model || '';" in content
+    assert "const useModelOverride = Boolean(data.custom_endpoint) || !listedModel;" in content
+    assert "customModelInput.value = useModelOverride ? savedModel : '';" in content
+    assert "else if (model) {" in content, "Server defaults should omit the model field"
 
     unsupported_serialization_patterns = [
         "formData.get('preset')",

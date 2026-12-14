@@ -10,10 +10,11 @@ import httpx
 import pytest
 from openai import APIConnectionError
 
+from langgraph_system_generator import cli
 from langgraph_system_generator.api import server
 from langgraph_system_generator.generator.agents import _llm
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
-from langgraph_system_generator.utils.config import ModelConfig
+from langgraph_system_generator.utils.config import ModelConfig, settings
 from langgraph_system_generator.utils.error_handling import GenerationError
 from langgraph_system_generator.utils.llm_endpoint_security import (
     NO_AUTH_KEY,
@@ -102,6 +103,118 @@ def outbound(monkeypatch):
             client.close()
         else:
             asyncio.run(client.aclose())
+
+
+@pytest.fixture
+def live_model_probe(monkeypatch, tmp_path, outbound):
+    """Exercise normal live admission and the real SDK using a fake provider."""
+    monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "_BASE_OUTPUT", tmp_path)
+    # ASGITransport skips startup, which normally clears the shutdown flag.
+    monkeypatch.setattr(server, "_shutting_down", False)
+    monkeypatch.setattr(server, "_hosted_access_enabled", lambda: True)
+    outbound[1]["status"] = 503
+
+    class Graph:
+        async def ainvoke(self, state, *, config):
+            model_config = state["generation_config"].to_model_config(
+                settings.default_model
+            )
+            await build_chat_llm(model_config=model_config).ainvoke("Offline model probe")
+
+    monkeypatch.setattr(cli, "_load_generator_graph", lambda: Graph)
+    return outbound[0]
+
+
+def assert_luna_request(request):
+    assert str(request.url) == OPENAI_BASE + "/responses"
+    payload = json.loads(request.content)
+    assert payload["model"] == "gpt-6-luna"
+    assert payload["reasoning"] == {"effort": "low"}
+    assert {"temperature", "top_p", "logprobs", "top_logprobs"}.isdisjoint(payload)
+
+
+@pytest.mark.parametrize("configured", ["gpt-6-luna", "gpt-5-mini"])
+def test_cli_omitted_model_uses_luna(monkeypatch, tmp_path, live_model_probe, configured):
+    monkeypatch.setattr(cli.settings, "default_model", configured)
+    assert cli.main([
+        "generate", "Model probe", "--mode", "live", "--output", str(tmp_path)
+    ]) == 1
+    (request,) = live_model_probe
+    assert_luna_request(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "override", "endpoint", "expected"),
+    [
+        ("gpt-6-luna", None, None, "gpt-6-luna"),
+        ("gpt-5-mini-2025-08-07", None, None, "gpt-6-luna"),
+        ("gpt-4.1", None, None, "gpt-4.1"),
+        ("gpt-5-mini", "gpt-5-future-release", None, "gpt-5-future-release"),
+        ("gpt-6-luna", "gpt-5-mini", CUSTOM_BASE, "gpt-5-mini"),
+    ],
+)
+async def test_live_api_model_resolution(
+    monkeypatch, tmp_path, live_model_probe, configured, override, endpoint, expected
+):
+    monkeypatch.setattr(server.settings, "default_model", configured)
+    data = {
+        "prompt": "Model probe",
+        "mode": "live",
+        "output_dir": str(tmp_path),
+        "temperature": 0.7,
+        "max_tokens": 4096,
+    }
+    if override is not None:
+        data["model"] = override
+    if endpoint is not None:
+        register(monkeypatch)
+        data["custom_endpoint"] = endpoint
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        response = await client.post("/generate", json=data)
+
+    # The mock ends the pipeline at the first outbound request.
+    assert response.status_code == 502, response.text
+    assert response.json()["detail"]["code"] == "llm_provider_error"
+    (request,) = live_model_probe
+    if expected == "gpt-6-luna":
+        assert_luna_request(request)
+        assert json.loads(request.content)["max_output_tokens"] == 4096
+    else:
+        assert str(request.url) == (endpoint or OPENAI_BASE) + "/chat/completions"
+        assert json.loads(request.content)["model"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/generate", "/generate-async"])
+@pytest.mark.parametrize(
+    "model", ["gpt-5-mini", "gpt-5-nano-2025-08-07", "gpt-5.2-chat-latest"]
+)
+async def test_live_api_rejects_retired_model_before_provider(
+    monkeypatch, live_model_probe, route, model
+):
+    monkeypatch.delenv("OPENAI_API_KEY")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            route, json={"prompt": "Model probe", "mode": "live", "model": model}
+        )
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "retired_openai_model"
+    assert not live_model_probe
+
+
+def test_live_cli_rejects_retired_model_before_provider(
+    monkeypatch, capsys, live_model_probe
+):
+    monkeypatch.delenv("OPENAI_API_KEY")
+    assert cli.main(["generate", "Model probe", "--mode", "live", "--model", "gpt-5"]) == 1
+    assert "OpenAI model 'gpt-5' has retired" in capsys.readouterr().out
+    assert not live_model_probe
 
 
 @pytest.mark.asyncio

@@ -70,12 +70,14 @@ from langgraph_system_generator.utils.llm_endpoint_security import (
 from langgraph_system_generator.utils.generation_options import (
     SUPPORTED_AGENT_TYPES,
     normalize_agent_type,
+    normalize_optional_string,
     resolve_architecture_type,
 )
 from langgraph_system_generator.utils.logging_utils import (
     configure_logging,
     LOG_LEVEL_CHOICES,
 )
+from langgraph_system_generator.utils.model_compatibility import resolve_live_model
 from langgraph_system_generator.utils.optional_deps import (
     OptionalDependencyError,
     require_optional_module,
@@ -1541,13 +1543,18 @@ async def generate_artifacts(
 
     review_policy = snapshot_review_policy(settings)
     binding = authorize_endpoint(custom_endpoint, endpoint_policy)
+    model = normalize_optional_string(model)
     if custom_endpoint and not model:
         raise GenerationError(
             "Custom endpoints require an explicit model.",
             code="model_required",
             status_code=400,
         )
+    resolved_model = model
     if mode == "live":
+        resolved_model = resolve_live_model(
+            model, default_model=settings.default_model, provider_id=binding.provider_id
+        )
         binding.credential()
 
     require_optional_module(
@@ -1565,7 +1572,7 @@ async def generate_artifacts(
     from langgraph_system_generator.notebook.exporters import NotebookExporter
 
     generation_config = GenerationConfig(
-        model=model,
+        model=resolved_model,
         temperature=temperature,
         max_tokens=max_tokens,
         api_base=binding.base_url if custom_endpoint else None,
