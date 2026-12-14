@@ -166,26 +166,32 @@ def test_public_docs_no_longer_describe_release_as_alpha() -> None:
         assert ALPHA_RELEASE_STATUS.search(content) is None
 
 
-def test_diagram_workflow_uses_pr_token_that_can_trigger_checks() -> None:
+def test_diagram_workflow_reserves_dedicated_token_for_publishing() -> None:
     workflow = _read(".github/workflows/diagram.yml")
+    _, token_steps = workflow.split("- name: Check diagram PR token", 1)
+    check, publish = token_steps.split("- name: Open diagram update PR", 1)
+    gate = "if: steps.diagram-token.outputs.available == 'true'"
 
-    assert "token: ${{ secrets.GH_PAT }}" in workflow
-    assert "token: ${{ github.token }}" not in workflow
-    assert "steps.diagram-token.outputs.available == 'true'" in workflow
-    assert "Skipping diagram refresh because secrets.GH_PAT is not configured" in workflow
+    assert "GH_PAT" not in workflow
+    assert "DIAGRAM_PR_TOKEN: ${{ secrets.DIAGRAM_PR_TOKEN }}" in check
+    assert "Skipping diagram PR publication" in check
+    assert "token: ${{ secrets.DIAGRAM_PR_TOKEN }}" in publish
+    assert gate in publish
+    assert workflow.count(gate) == 1
 
 
-def test_diagram_workflow_authenticates_checkout_before_diagram_generation() -> None:
+def test_diagram_workflow_checks_out_and_renders_before_checking_pr_token() -> None:
     workflow = _read(".github/workflows/diagram.yml")
+    _, diagram_steps = workflow.split("- name: Checkout code", 1)
+    checkout, diagram_steps = diagram_steps.split("- name: Update diagram", 1)
+    render, _ = diagram_steps.split("- name: Check diagram PR token", 1)
 
-    token_check_index = workflow.index("- name: Check diagram PR token")
-    checkout_index = workflow.index("- name: Checkout code")
-    update_index = workflow.index("- name: Update diagram")
-
-    assert token_check_index < checkout_index < update_index
-    assert "if: steps.diagram-token.outputs.available == 'true'" in workflow
-    assert "uses: actions/checkout@v7.0.1" in workflow
-    assert "persist-credentials: true" in workflow
+    assert "uses: actions/checkout@v7.0.1" in checkout
+    assert "persist-credentials: false" in checkout
+    assert "token:" not in checkout
+    assert "if:" not in checkout
+    assert "should_push: false" in render
+    assert "if:" not in render
 
 
 def test_diagram_workflow_does_not_grant_unused_github_token_write_permissions() -> None:
