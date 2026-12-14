@@ -110,6 +110,8 @@ def live_model_probe(monkeypatch, tmp_path, outbound):
     """Exercise normal live admission and the real SDK using a fake provider."""
     monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(server, "_BASE_OUTPUT", tmp_path)
+    # ASGITransport skips startup, which normally clears the shutdown flag.
+    monkeypatch.setattr(server, "_shutting_down", False)
     monkeypatch.setattr(server, "_hosted_access_enabled", lambda: True)
     outbound[1]["status"] = 503
 
