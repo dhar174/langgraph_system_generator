@@ -80,9 +80,13 @@ and opens an update pull request
 **Workflow**:
 1. Run CodeQL security analysis.
 2. Check out `main` and render the repository visualization.
-3. If `DIAGRAM_PR_TOKEN` is available, publish any diagram update through the
-   `automation/repo-visualization-diagram` pull request. Otherwise, the workflow
-   records a notice and skips publication.
+3. Compare the rendered SVG with the checked-in version. The comparison ignores
+   differences of at most `1e-9` SVG units in group translations, circle radii,
+   and path coordinates. Changes to labels, other attributes, or the SVG
+   structure still qualify for publication.
+4. If the diagram changed and `DIAGRAM_PR_TOKEN` is available, publish the
+   original rendered SVG through the `automation/repo-visualization-diagram`
+   pull request. Otherwise, the workflow records a notice and skips publication.
 
 Use a fine-grained personal access token limited to this repository with
 `Contents: Read and write` and `Pull requests: Read and write`. The shared

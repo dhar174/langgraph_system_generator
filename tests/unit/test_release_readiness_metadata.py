@@ -173,6 +173,7 @@ def test_diagram_workflow_reserves_dedicated_token_for_publishing() -> None:
     gate = "if: steps.diagram-token.outputs.available == 'true'"
 
     assert "GH_PAT" not in workflow
+    assert "if: steps.diagram-diff.outputs.changed == 'true'" in check
     assert "DIAGRAM_PR_TOKEN: ${{ secrets.DIAGRAM_PR_TOKEN }}" in check
     assert "Skipping diagram PR publication" in check
     assert "token: ${{ secrets.DIAGRAM_PR_TOKEN }}" in publish
@@ -184,7 +185,8 @@ def test_diagram_workflow_checks_out_and_renders_before_checking_pr_token() -> N
     workflow = _read(".github/workflows/diagram.yml")
     _, diagram_steps = workflow.split("- name: Checkout code", 1)
     checkout, diagram_steps = diagram_steps.split("- name: Update diagram", 1)
-    render, _ = diagram_steps.split("- name: Check diagram PR token", 1)
+    render, diagram_steps = diagram_steps.split("- name: Compare generated diagram", 1)
+    compare, _ = diagram_steps.split("- name: Check diagram PR token", 1)
 
     assert "uses: actions/checkout@v7.0.1" in checkout
     assert "persist-credentials: false" in checkout
@@ -192,6 +194,8 @@ def test_diagram_workflow_checks_out_and_renders_before_checking_pr_token() -> N
     assert "if:" not in checkout
     assert "should_push: false" in render
     assert "if:" not in render
+    assert "id: diagram-diff" in compare
+    assert "git show HEAD:diagram.svg | python3 scripts/compare_diagram_svg.py diagram.svg" in compare
 
 
 def test_diagram_workflow_does_not_grant_unused_github_token_write_permissions() -> None:
