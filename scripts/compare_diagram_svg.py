@@ -15,11 +15,58 @@ COORDINATE_TOLERANCE = Decimal("1e-9")
 NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 NUMBER_TOKEN = re.compile(f"({NUMBER})")
 TRANSLATION = re.compile(rf"translate\(\s*{NUMBER}(?:\s*,\s*|\s+){NUMBER}\s*\)")
+ARC_ARGUMENTS = re.compile(r"[Aa]([^AaCcHhLlMmQqSsTtVvZz]*)")
+ARC_SEPARATOR = re.compile(r"[\s,]+")
+
+
+class _SvgTreeBuilder(ET.TreeBuilder):
+    def __init__(self) -> None:
+        super().__init__(insert_comments=True, insert_pis=True)
+        self.depth = 0
+        self.document_nodes: list[tuple[str, ...]] = []
+
+    def start(self, tag: str, attrs: dict[str, str]) -> ET.Element:
+        if self.depth == 0:
+            self.document_nodes.append(("root",))
+        self.depth += 1
+        return super().start(tag, attrs)
+
+    def end(self, tag: str) -> ET.Element:
+        self.depth -= 1
+        return super().end(tag)
+
+    def comment(self, text: str) -> ET.Element:
+        if self.depth == 0:
+            self.document_nodes.append(("comment", text))
+        return super().comment(text)
+
+    def pi(self, target: str, text: str | None = None) -> ET.Element:
+        if self.depth == 0:
+            self.document_nodes.append(("pi", target, text or ""))
+        return super().pi(target, text)
+
+
+def _has_separated_arc_arguments(path: str) -> bool:
+    for arguments in ARC_ARGUMENTS.findall(path):
+        tokens = ARC_SEPARATOR.split(arguments.strip())
+        if (
+            len(tokens) % 7
+            or any(not NUMBER_TOKEN.fullmatch(token) for token in tokens)
+            or any(flag not in {"0", "1"} for flag in tokens[3::7] + tokens[4::7])
+        ):
+            return False
+    return True
 
 
 def _same_geometry(attribute: str, before: str, after: str) -> bool:
     if attribute == "transform" and not (
         TRANSLATION.fullmatch(before) and TRANSLATION.fullmatch(after)
+    ):
+        return False
+
+    # Arc flags can be packed with each other or with the next coordinate.
+    if attribute == "d" and not (
+        _has_separated_arc_arguments(before) and _has_separated_arc_arguments(after)
     ):
         return False
 
@@ -60,20 +107,17 @@ def equivalent_svg(before: bytes, after: bytes) -> bool:
     if before == after:
         return True
 
+    old_builder, new_builder = _SvgTreeBuilder(), _SvgTreeBuilder()
     try:
-        roots = [
-            ET.fromstring(
-                content,
-                parser=ET.XMLParser(
-                    target=ET.TreeBuilder(insert_comments=True, insert_pis=True)
-                ),
-            )
-            for content in (before, after)
-        ]
+        old_root = ET.fromstring(before, parser=ET.XMLParser(target=old_builder))
+        new_root = ET.fromstring(after, parser=ET.XMLParser(target=new_builder))
     except ET.ParseError:
         # If comparison is impossible, preserve the byte-level change.
         return False
-    return _same_element(*roots)
+
+    return old_builder.document_nodes == new_builder.document_nodes and _same_element(
+        old_root, new_root
+    )
 
 
 def main() -> None:

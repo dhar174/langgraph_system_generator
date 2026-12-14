@@ -41,3 +41,17 @@ def test_suppresses_observed_geometry_drift() -> None:
 def test_preserves_substantive_diagram_changes(before: bytes, after: bytes) -> None:
     assert before in BASE
     assert not equivalent_svg(BASE, BASE.replace(before, after, 1))
+
+
+def test_preserves_document_stylesheet_changes() -> None:
+    before = b'<?xml-stylesheet type="text/css" href="light.css"?>' + BASE
+    after = before.replace(b"light.css", b"dark.css")
+    assert not equivalent_svg(before, after)
+
+
+def test_preserves_compact_arc_flag_changes() -> None:
+    # The arc selects different flags and an x endpoint of .5 vs 1.5.
+    before = BASE.replace(b"0 0 1 0 -68.85414407441988", b"0 01.5 -68.85414407441988")
+    after = before.replace(b"01.5", b"001.5")
+    assert before != after
+    assert not equivalent_svg(before, after)
