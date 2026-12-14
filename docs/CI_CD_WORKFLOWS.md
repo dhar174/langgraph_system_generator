@@ -71,25 +71,22 @@ and opens an update pull request
 - **Depends on CodeQL**: Job waits for security scan to pass
 - Action pinned to `@0.9.1`, the latest published `githubocto/repo-visualizer`
   tag currently used by the workflow (previously used unpinned `@main`)
-- Minimal `GITHUB_TOKEN` permissions: the diagram job keeps `contents: read`
-  because branch and pull request writes use the explicit automation token
-- Checks `secrets.GH_PAT` before checkout, then uses that token for checkout
-  and create-pull-request so automation PRs can trigger normal pull request
-  checks under branch protection
-- Skips checkout, diagram generation, and PR creation with a workflow notice if
-  `secrets.GH_PAT` is not configured, rather than failing the whole workflow
+- Checkout uses the built-in `GITHUB_TOKEN` with `contents: read` and
+  `persist-credentials: false`.
+- The visualizer renders `diagram.svg` locally with `should_push: false`.
+- The dedicated `DIAGRAM_PR_TOKEN` repository secret authorizes the publication
+  step so the generated PR can start its required checks automatically.
 
 **Workflow**:
-1. Run CodeQL security analysis
-2. Check whether `secrets.GH_PAT` is configured
-3. If the token is available, checkout `main`, generate repo visualization, and
-   open or update an `automation/repo-visualization-diagram` pull request with
-   `diagram.svg`
+1. Run CodeQL security analysis.
+2. Check out `main` and render the repository visualization.
+3. If `DIAGRAM_PR_TOKEN` is available, publish any diagram update through the
+   `automation/repo-visualization-diagram` pull request. Otherwise, the workflow
+   records a notice and skips publication.
 
-`GH_PAT` must be a repository automation token with enough scope to checkout
-the repository, push the automation branch, and open/update pull requests. The
-default `GITHUB_TOKEN` is not used for this path because PRs created with it do
-not trigger the same pull request checks required for protected-branch merging.
+Use a fine-grained personal access token limited to this repository with
+`Contents: Read and write` and `Pull requests: Read and write`. The shared
+`GH_PAT` belongs to the milestone wiki workflow.
 
 The docs-owned Mermaid/DOT/JSON/Figma repository architecture bundle under
 `docs/diagrams/repo-architecture-visualizer/` is refreshed locally through the
