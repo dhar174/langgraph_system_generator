@@ -20,9 +20,19 @@ from langgraph_system_generator.generator.agents import (
 from langgraph_system_generator.generator.architecture_registry import (
     get_default_architecture_registry,
 )
+from langgraph_system_generator.generator.notebook_composer_registry import (
+    compose_operation_router,
+)
+from langgraph_system_generator.generator.operation_router import (
+    design_operation_router,
+    is_operation_router,
+    requests_operation_router,
+)
 from langgraph_system_generator.generator.state import (
     ArchitectureFeedback,
+    build_constraint_type_registry,
     CellSpec,
+    Constraint,
     DocSnippet,
     DocsRetrievalFeedback,
     GeneratorState,
@@ -35,6 +45,7 @@ from langgraph_system_generator.generator.state import (
     NotebookPlan,
     QAReport,
     QARepairFeedback,
+    RequirementsFeedback,
     ToolPlanningFeedback,
 )
 from langgraph_system_generator.notebook.composer import (
@@ -471,15 +482,34 @@ async def intake_node(state: GeneratorState) -> Dict[str, Any]:
     Returns:
         Updated state with extracted constraints
     """
-    analyst = RequirementsAnalyst(model_config=_resolve_model_config(state))
     requirements_messages = state.get("requirements_messages") or []
+    existing_constraints = state.get("constraints") or []
+    prompt = state["user_prompt"]
+    if requests_operation_router(
+        prompt,
+        _requested_architecture_type(state),
+        requirements_messages=requirements_messages,
+        constraints=existing_constraints,
+    ):
+        # The supported request already specifies the entire recipe. Preserve
+        # it verbatim so graph qualification can verify the resolved contract.
+        return {
+            "constraints": [Constraint(type="goal", value=prompt, priority=5)],
+            "requirements_feedback": RequirementsFeedback(
+                available_constraint_types=build_constraint_type_registry(
+                    settings.requirements_constraint_types
+                ),
+                dialog_turn_count=max(1, len(requirements_messages)),
+            ),
+        }
+    analyst = RequirementsAnalyst(model_config=_resolve_model_config(state))
     if requirements_messages:
         analysis = await analyst.analyze_dialog(
             requirements_messages,
-            existing_constraints=state.get("constraints") or [],
+            existing_constraints=existing_constraints,
         )
     else:
-        analysis = await analyst.analyze(state["user_prompt"])
+        analysis = await analyst.analyze(prompt)
 
     return {
         "constraints": analysis.constraints,
@@ -925,8 +955,6 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
     Returns:
         Updated state with workflow design and notebook plan
     """
-    designer = GraphDesigner(model_config=_resolve_model_config(state))
-
     selected_patterns = state.get("selected_patterns", {}) or {}
     architecture_type = resolve_architecture_type(
         state.get("architecture_type"),
@@ -938,7 +966,18 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
         "selected_patterns": selected_patterns,
     }
 
-    design_result = await designer.design_workflow(architecture, state["constraints"])
+    if requests_operation_router(
+        state["user_prompt"],
+        architecture_type,
+        requirements_messages=state.get("requirements_messages") or [],
+        constraints=state.get("constraints") or [],
+    ):
+        design_result = design_operation_router()
+    else:
+        designer = GraphDesigner(model_config=_resolve_model_config(state))
+        design_result = await designer.design_workflow(
+            architecture, state["constraints"]
+        )
     workflow_design = design_result.to_workflow_design_payload()
     if selected_patterns.get("primary") == "hybrid":
         workflow_design.setdefault("selected_patterns", selected_patterns)
@@ -976,9 +1015,10 @@ async def tooling_plan_node(state: GeneratorState) -> Dict[str, Any]:
     Returns:
         Updated state with tools plan
     """
-    engineer = ToolchainEngineer(model_config=_resolve_model_config(state))
-
     workflow_design = state.get("workflow_design") or {}
+    if is_operation_router(workflow_design):
+        return {"tools_plan": [], "tool_planning_feedback": ToolPlanningFeedback()}
+    engineer = ToolchainEngineer(model_config=_resolve_model_config(state))
     planning = await engineer.plan_tools(workflow_design, state["constraints"])
 
     return {
@@ -996,8 +1036,6 @@ async def notebook_assembly_node(state: GeneratorState) -> Dict[str, Any]:
     Returns:
         Updated state with generated cells
     """
-    composer = NotebookComposer(model_config=_resolve_model_config(state))
-
     notebook_plan = state.get("notebook_plan")
     workflow_design = dict(state.get("workflow_design", {}) or {})
     graph_exports = state.get("graph_exports")
@@ -1007,24 +1045,24 @@ async def notebook_assembly_node(state: GeneratorState) -> Dict[str, Any]:
             if hasattr(graph_exports, "model_dump")
             else graph_exports
         )
-    tools_plan = state.get("tools_plan", [])
-    tool_planning_feedback = state.get("tool_planning_feedback")
-
-    architecture = {
-        "architecture_type": resolve_architecture_type(
-            state.get("architecture_type"),
-            state.get("selected_patterns", {}) or {},
-        ),
-        "justification": state["architecture_justification"],
-    }
-
-    composition = await composer.compose_notebook(
-        notebook_plan,
-        workflow_design,
-        tools_plan,
-        architecture,
-        tool_planning_feedback=tool_planning_feedback,
-    )
+    if is_operation_router(workflow_design):
+        composition = compose_operation_router(notebook_plan, workflow_design)
+    else:
+        composer = NotebookComposer(model_config=_resolve_model_config(state))
+        architecture = {
+            "architecture_type": resolve_architecture_type(
+                state.get("architecture_type"),
+                state.get("selected_patterns", {}) or {},
+            ),
+            "justification": state["architecture_justification"],
+        }
+        composition = await composer.compose_notebook(
+            notebook_plan,
+            workflow_design,
+            state.get("tools_plan", []),
+            architecture,
+            tool_planning_feedback=state.get("tool_planning_feedback"),
+        )
 
     return {
         "generated_cells": composition.cells,

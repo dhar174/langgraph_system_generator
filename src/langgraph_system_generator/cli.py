@@ -37,6 +37,13 @@ from langgraph_system_generator.generator.state import (
 from langgraph_system_generator.generator.architecture_registry import (
     get_default_architecture_registry,
 )
+from langgraph_system_generator.generator.notebook_composer_registry import (
+    compose_operation_router,
+)
+from langgraph_system_generator.generator.operation_router import (
+    design_operation_router,
+    requests_operation_router,
+)
 from langgraph_system_generator.generator.tool_registry import get_tool_registry
 from langgraph_system_generator.qa.summary import (
     build_qa_summary,
@@ -1025,7 +1032,12 @@ def _load_generator_graph() -> Any:
     return graph_module.create_generator_graph
 
 
-def _build_stub_result(prompt: str, agent_type: str | None = None) -> Dict[str, Any]:
+def _build_stub_result(
+    prompt: str,
+    agent_type: str | None = None,
+    *,
+    requirements_messages: List[Dict[str, str]] | None = None,
+) -> Dict[str, Any]:
     """Create a deterministic, offline-friendly generation result."""
     (
         RouterPattern,
@@ -1092,19 +1104,26 @@ def _build_stub_result(prompt: str, agent_type: str | None = None) -> Dict[str, 
     )
 
     graph_registration = graph_design_registry.get(architecture_type)
-    graph_design = normalize_graph_design(
-        graph_registration.fallback_builder(
-            architecture={
-                "architecture_type": architecture_type,
-                "selected_patterns": {
-                    "primary": architecture_type,
-                    "secondary": secondary_patterns,
+    operation_router = requests_operation_router(
+        prompt, architecture_type, requirements_messages=requirements_messages or []
+    )
+    graph_design = (
+        design_operation_router()
+        if operation_router
+        else normalize_graph_design(
+            graph_registration.fallback_builder(
+                architecture={
+                    "architecture_type": architecture_type,
+                    "selected_patterns": {
+                        "primary": architecture_type,
+                        "secondary": secondary_patterns,
+                    },
                 },
-            },
-            constraints=constraints,
-        ),
-        architecture_type,
-        graph_registration,
+                constraints=constraints,
+            ),
+            architecture_type,
+            graph_registration,
+        )
     )
     graph_design_issues = validate_graph_design(graph_design, graph_registration)
     graph_design_errors = graph_design_issue_messages(
@@ -1125,24 +1144,35 @@ def _build_stub_result(prompt: str, agent_type: str | None = None) -> Dict[str, 
             },
             status_code=500,
         )
-    graph_exports = build_graph_exports(
-        graph_design,
-        graph_registration,
-        graph_design_issues,
-        graph_design_warnings,
+    graph_exports = (
+        graph_design.exports
+        if operation_router
+        else build_graph_exports(
+            graph_design,
+            graph_registration,
+            graph_design_issues,
+            graph_design_warnings,
+        )
     )
-    graph_design_feedback = GraphDesignFeedback(
-        fallback_used=False,
-        validation_errors=graph_design_errors,
-        warnings=graph_design_warnings,
-        validation_issues=graph_design_issues,
-        composition_strategy=graph_registration.composition_strategy,
+    graph_design_feedback = (
+        graph_design.feedback
+        if operation_router
+        else GraphDesignFeedback(
+            fallback_used=False,
+            validation_errors=graph_design_errors,
+            warnings=graph_design_warnings,
+            validation_issues=graph_design_issues,
+            composition_strategy=graph_registration.composition_strategy,
+        )
     )
     workflow_design = graph_design.to_workflow_design_payload()
     workflow_design["selected_patterns"] = {
         "primary": architecture_type,
         "secondary": secondary_patterns,
     }
+    operation_composition = (
+        compose_operation_router(plan, workflow_design) if operation_router else None
+    )
 
     cells: List[CellSpec] = [
         CellSpec(
@@ -1172,7 +1202,10 @@ def _build_stub_result(prompt: str, agent_type: str | None = None) -> Dict[str, 
             )
         )
 
-    if architecture_type == "router":
+    if operation_composition:
+        cells = operation_composition.cells
+        plan.cell_count_estimate = len(cells)
+    elif architecture_type == "router":
         routes = ["search", "analyze", "summarize"]
         route_purposes = {
             "search": "Search for information",
@@ -1439,34 +1472,42 @@ def _build_stub_result(prompt: str, agent_type: str | None = None) -> Dict[str, 
             fallback_used=False,
             available_tool_ids=_available_tool_ids(),
         ),
-        "notebook_composition_feedback": NotebookCompositionFeedback(
-            fallback_used=False,
-            resolved_model=settings.default_model,
-            resolved_api_base=None,
-            resolved_max_iterations=settings.notebook_composer_default_max_iterations,
-            sections_built=["intro", "install", "state", "nodes", "graph"],
+        "notebook_composition_feedback": (
+            operation_composition.feedback
+            if operation_composition
+            else NotebookCompositionFeedback(
+                fallback_used=False,
+                resolved_model=settings.default_model,
+                resolved_api_base=None,
+                resolved_max_iterations=settings.notebook_composer_default_max_iterations,
+                sections_built=["intro", "install", "state", "nodes", "graph"],
+            )
         ),
-        "notebook_dependency_plan": NotebookDependencyPlan(
-            packages=["langgraph", "langchain-openai>=1.7.2,<2.0.0"],
-            install_commands=[
-                'python -m pip install -q langgraph "langchain-openai>=1.7.2,<2.0.0"'
-            ],
-            runtime_notes=[
-                "Stub mode emits a deterministic dependency plan for the generated notebook.",
-                *(
-                    [
-                        (
-                            "Deep Agents cells run in deterministic fallback mode when "
-                            "the optional deepagents SDK is unavailable; install it "
-                            "manually with `python -m pip install deepagents` only for "
-                            "live execution."
-                        )
-                    ]
-                    if architecture_type == "deepagents"
-                    else []
-                ),
-            ],
-            provider_env_vars=["OPENAI_API_KEY"],
+        "notebook_dependency_plan": (
+            operation_composition.dependency_plan
+            if operation_composition
+            else NotebookDependencyPlan(
+                packages=["langgraph", "langchain-openai>=1.7.2,<2.0.0"],
+                install_commands=[
+                    'python -m pip install -q langgraph "langchain-openai>=1.7.2,<2.0.0"'
+                ],
+                runtime_notes=[
+                    "Stub mode emits a deterministic dependency plan for the generated notebook.",
+                    *(
+                        [
+                            (
+                                "Deep Agents cells run in deterministic fallback mode when "
+                                "the optional deepagents SDK is unavailable; install it "
+                                "manually with `python -m pip install deepagents` only for "
+                                "live execution."
+                            )
+                        ]
+                        if architecture_type == "deepagents"
+                        else []
+                    ),
+                ],
+                provider_env_vars=["OPENAI_API_KEY"],
+            )
         ),
         "qa_repair_feedback": QARepairFeedback(),
         "selected_patterns": {
@@ -1678,7 +1719,14 @@ async def generate_artifacts(
         tracker.finish("graph_invoke", "Generator graph completed.", percentage=60)
     else:
         tracker.start("stub_build", "Building stub result...", percentage=30)
-        result = _build_stub_result(prompt, agent_type=agent_type)
+        if requirements_messages:
+            result = _build_stub_result(
+                prompt,
+                agent_type=agent_type,
+                requirements_messages=requirements_messages,
+            )
+        else:
+            result = _build_stub_result(prompt, agent_type=agent_type)
         tracker.finish("stub_build", "Stub generation complete.", percentage=60)
 
     tracker.start("serialize", "Serializing generation results...", percentage=62)
