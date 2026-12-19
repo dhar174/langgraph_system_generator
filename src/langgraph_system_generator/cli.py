@@ -1032,7 +1032,12 @@ def _load_generator_graph() -> Any:
     return graph_module.create_generator_graph
 
 
-def _build_stub_result(prompt: str, agent_type: str | None = None) -> Dict[str, Any]:
+def _build_stub_result(
+    prompt: str,
+    agent_type: str | None = None,
+    *,
+    requirements_messages: List[Dict[str, str]] | None = None,
+) -> Dict[str, Any]:
     """Create a deterministic, offline-friendly generation result."""
     (
         RouterPattern,
@@ -1099,7 +1104,9 @@ def _build_stub_result(prompt: str, agent_type: str | None = None) -> Dict[str, 
     )
 
     graph_registration = graph_design_registry.get(architecture_type)
-    operation_router = requests_operation_router(prompt, architecture_type)
+    operation_router = requests_operation_router(
+        prompt, architecture_type, requirements_messages=requirements_messages or []
+    )
     graph_design = (
         design_operation_router()
         if operation_router
@@ -1712,7 +1719,14 @@ async def generate_artifacts(
         tracker.finish("graph_invoke", "Generator graph completed.", percentage=60)
     else:
         tracker.start("stub_build", "Building stub result...", percentage=30)
-        result = _build_stub_result(prompt, agent_type=agent_type)
+        if requirements_messages:
+            result = _build_stub_result(
+                prompt,
+                agent_type=agent_type,
+                requirements_messages=requirements_messages,
+            )
+        else:
+            result = _build_stub_result(prompt, agent_type=agent_type)
         tracker.finish("stub_build", "Stub generation complete.", percentage=60)
 
     tracker.start("serialize", "Serializing generation results...", percentage=62)

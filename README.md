@@ -253,10 +253,11 @@ lnf --log-level DEBUG generate "Create a router-based chatbot" \
 
 Pass `--mode live` to `lnf generate` when you have `OPENAI_API_KEY` configured and want to invoke the full generator graph.
 
-A router request that explicitly uses `operation="kg_to_g"` and asks for a
-credential-free notebook produces a deterministic units router. It accepts
-`operation` and `kilograms`, reports an error for unknown operations, and runs
-with preinstalled LangGraph and no network access.
+Use the prompt `Create a credential-free router for operation kg_to_g.` for the
+built-in units router. It accepts `operation` and `kilograms`, reports an error
+for unknown operations, and runs with preinstalled LangGraph and no network
+access. Requests that add requirements outside this recipe receive an
+unsupported-requirements error.
 
 For API and CLI default verbosity, set `LNF_LOG_LEVEL` (or `LOG_LEVEL`) to one of:
 `TRACE`, `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`.

@@ -7,6 +7,7 @@ from functools import lru_cache
 import importlib
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
+from langgraph_system_generator.generator.operation_router import operation_router_exports
 from langgraph_system_generator.generator.state import (
     CellSpec,
     NotebookCompositionFeedback,
@@ -301,7 +302,7 @@ def compose_operation_router(
     plan: NotebookPlan, workflow_design: dict[str, Any]
 ) -> NotebookCompositionResult:
     """Render the registered operation router with no runtime provider or tools."""
-    exports = workflow_design["graph_exports"]
+    exports = operation_router_exports(workflow_design)
     schema = exports["schema"]
     branches = schema["conditional_edges"][0]["branches"]
     cells = [

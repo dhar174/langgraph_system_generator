@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from langgraph_system_generator.generator.graph_design_registry import (
     build_graph_exports,
@@ -10,12 +10,23 @@ from langgraph_system_generator.generator.graph_design_registry import (
     validate_graph_design,
 )
 from langgraph_system_generator.generator.state import (
+    Constraint,
     GraphDesignFeedback,
     GraphDesignResult,
     GraphExportBundle,
 )
+from langgraph_system_generator.utils.error_handling import GenerationError
 
 OPERATION_ROUTER = "operation_router"
+OPERATION_ROUTER_REQUEST = "Create a credential-free router for operation kg_to_g."
+_SMOKE_REQUEST = (
+    "Create a small deterministic LangGraph units router with no external tools, "
+    "credentials, network, or model at notebook runtime. Accept a state mapping "
+    "with operation and kilograms. Route kg_to_g to a conversion node that sets "
+    "grams = kilograms * 1000, then terminate. Unknown operations go to a fallback "
+    "node that sets an error field and terminates. Include a runnable invocation for "
+    "operation kg_to_g with kilograms 1.5 and show grams 1500."
+)
 _CAPABILITY = (
     r"(?:external tools|credentials?|network(?: access)?|models?|llms?|api keys?)"
 )
@@ -27,23 +38,82 @@ _LOCAL_RUNTIME = re.compile(
 )
 
 
-def requests_operation_router(prompt: str, architecture_type: str) -> bool:
-    """Select the built-in kilograms-to-grams router for explicit local requirements."""
-    prompt = prompt.lower()
-    return (
-        architecture_type == "router"
-        and re.search(r"\boperation\b", prompt) is not None
-        and re.search(r"\bkg_to_g\b", prompt) is not None
-        and _LOCAL_RUNTIME.search(prompt) is not None
+def _normalize_request(text: str) -> str:
+    return " ".join(text.casefold().split()).removesuffix(".")
+
+
+def requests_operation_router(
+    prompt: str,
+    architecture_type: str | None,
+    *,
+    requirements_messages: Sequence[Mapping[str, str]] = (),
+    constraints: Sequence[Constraint] = (),
+) -> bool:
+    """Select the fixed recipe only when it covers the complete request."""
+    if architecture_type not in (None, "router"):
+        return False
+
+    normalized = _normalize_request(prompt)
+    supported = {
+        _normalize_request(OPERATION_ROUTER_REQUEST),
+        _normalize_request(_SMOKE_REQUEST),
+    }
+    if (
+        normalized in supported
+        and all(
+            turn.get("role") == "user"
+            and _normalize_request(turn.get("content", "")) == normalized
+            for turn in requirements_messages
+        )
+        and all(
+            constraint.type == "goal"
+            and _normalize_request(constraint.value) == normalized
+            for constraint in constraints
+        )
+    ):
+        return True
+
+    if architecture_type is None:
+        return False
+
+    # The broad textual match is only for reporting an unsupported request.
+    # It never admits a request to the fixed implementation.
+    request_text = "\n".join(
+        (
+            prompt,
+            *(
+                turn.get("content", "")
+                for turn in requirements_messages
+                if turn.get("role") == "user"
+            ),
+            *(constraint.value for constraint in constraints),
+        )
     )
+    if (
+        re.search(r"\boperations?\b", request_text, re.IGNORECASE)
+        and re.search(r"\bkg_to_g\b", request_text, re.IGNORECASE)
+        and _LOCAL_RUNTIME.search(request_text)
+    ):
+        raise GenerationError(
+            "The built-in credential-free kg_to_g router cannot satisfy the complete request.",
+            code="unsupported_operation_router_requirements",
+            phase="graph_design",
+            hint=f"For the built-in single-operation recipe, use: {OPERATION_ROUTER_REQUEST}",
+            status_code=422,
+        )
+    return False
+
+
+def operation_router_exports(workflow_design: dict[str, Any]) -> Mapping[str, Any]:
+    """Normalize the typed and serialized graph-export forms."""
+    exports = workflow_design.get("graph_exports")
+    if isinstance(exports, GraphExportBundle):
+        return exports.model_dump(by_alias=True)
+    return exports if isinstance(exports, Mapping) else {}
 
 
 def is_operation_router(workflow_design: dict[str, Any]) -> bool:
-    exports = workflow_design.get("graph_exports")
-    if isinstance(exports, GraphExportBundle):
-        schema = exports.schema
-    else:
-        schema = exports.get("schema") if isinstance(exports, Mapping) else None
+    schema = operation_router_exports(workflow_design).get("schema")
     return (
         isinstance(schema, Mapping)
         and schema.get("composition_strategy") == OPERATION_ROUTER

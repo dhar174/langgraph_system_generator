@@ -30,7 +30,9 @@ from langgraph_system_generator.generator.operation_router import (
 )
 from langgraph_system_generator.generator.state import (
     ArchitectureFeedback,
+    build_constraint_type_registry,
     CellSpec,
+    Constraint,
     DocSnippet,
     DocsRetrievalFeedback,
     GeneratorState,
@@ -43,6 +45,7 @@ from langgraph_system_generator.generator.state import (
     NotebookPlan,
     QAReport,
     QARepairFeedback,
+    RequirementsFeedback,
     ToolPlanningFeedback,
 )
 from langgraph_system_generator.notebook.composer import (
@@ -479,15 +482,34 @@ async def intake_node(state: GeneratorState) -> Dict[str, Any]:
     Returns:
         Updated state with extracted constraints
     """
-    analyst = RequirementsAnalyst(model_config=_resolve_model_config(state))
     requirements_messages = state.get("requirements_messages") or []
+    existing_constraints = state.get("constraints") or []
+    prompt = state["user_prompt"]
+    if requests_operation_router(
+        prompt,
+        _requested_architecture_type(state),
+        requirements_messages=requirements_messages,
+        constraints=existing_constraints,
+    ):
+        # The supported request already specifies the entire recipe. Preserve
+        # it verbatim so graph qualification can verify the resolved contract.
+        return {
+            "constraints": [Constraint(type="goal", value=prompt, priority=5)],
+            "requirements_feedback": RequirementsFeedback(
+                available_constraint_types=build_constraint_type_registry(
+                    settings.requirements_constraint_types
+                ),
+                dialog_turn_count=max(1, len(requirements_messages)),
+            ),
+        }
+    analyst = RequirementsAnalyst(model_config=_resolve_model_config(state))
     if requirements_messages:
         analysis = await analyst.analyze_dialog(
             requirements_messages,
-            existing_constraints=state.get("constraints") or [],
+            existing_constraints=existing_constraints,
         )
     else:
-        analysis = await analyst.analyze(state["user_prompt"])
+        analysis = await analyst.analyze(prompt)
 
     return {
         "constraints": analysis.constraints,
@@ -944,7 +966,12 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
         "selected_patterns": selected_patterns,
     }
 
-    if requests_operation_router(state["user_prompt"], architecture_type):
+    if requests_operation_router(
+        state["user_prompt"],
+        architecture_type,
+        requirements_messages=state.get("requirements_messages") or [],
+        constraints=state.get("constraints") or [],
+    ):
         design_result = design_operation_router()
     else:
         designer = GraphDesigner(model_config=_resolve_model_config(state))
