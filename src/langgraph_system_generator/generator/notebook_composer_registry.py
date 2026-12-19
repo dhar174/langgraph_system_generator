@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 from langgraph_system_generator.generator.state import (
     CellSpec,
     NotebookCompositionFeedback,
+    NotebookCompositionResult,
     NotebookDependencyPlan,
     NotebookPlan,
     ToolPlanningFeedback,
@@ -293,6 +294,116 @@ def _build_intro_section(
         context.notebook_plan,
         context.architecture.get("justification"),
         context.workflow_design.get("graph_exports"),
+    )
+
+
+def compose_operation_router(
+    plan: NotebookPlan, workflow_design: dict[str, Any]
+) -> NotebookCompositionResult:
+    """Render the registered operation router with no runtime provider or tools."""
+    exports = workflow_design["graph_exports"]
+    schema = exports["schema"]
+    branches = schema["conditional_edges"][0]["branches"]
+    cells = [
+        CellSpec(
+            cell_type="markdown",
+            content=f"# {plan.title}\n\n```mermaid\n{exports['mermaid']}\n```",
+            section="intro",
+        ),
+        CellSpec(
+            cell_type="markdown",
+            content="## Setup\n\nUse a Python kernel with LangGraph already installed.",
+            section="setup",
+        ),
+        CellSpec(
+            cell_type="markdown",
+            content="## Configuration\n\nThis graph needs no model, credentials, or network access.",
+            section="config",
+        ),
+        CellSpec(
+            cell_type="code",
+            section="state",
+            content="""from typing import TypedDict
+
+class WorkflowState(TypedDict, total=False):
+    operation: str
+    kilograms: float
+    grams: float | None
+    error: str | None""",
+        ),
+        CellSpec(
+            cell_type="code",
+            section="nodes",
+            content="""from math import isfinite
+
+def units_router_node(state: WorkflowState) -> dict:
+    return {"grams": None, "error": None}
+
+def kg_to_g_conversion_node(state: WorkflowState) -> dict:
+    kilograms = state.get("kilograms")
+    if type(kilograms) in (int, float):
+        try:
+            grams = kilograms * 1000.0
+            if isfinite(grams):
+                return {"grams": grams}
+        except OverflowError:
+            pass
+    return {"error": "kilograms must be a finite number within the conversion range"}
+
+def unknown_operation_fallback_node(state: WorkflowState) -> dict:
+    return {"error": "Unknown operation"}
+
+def terminal_node(state: WorkflowState) -> dict:
+    return {}""",
+        ),
+        CellSpec(
+            cell_type="code",
+            section="graph",
+            metadata={"canonical_graph_schema": schema},
+            content=f"""from langgraph.graph import END, START, StateGraph
+
+CANONICAL_GRAPH_SPEC = {schema!r}
+
+def route_operation(state: WorkflowState) -> str:
+    return "kg_to_g" if state.get("operation") == "kg_to_g" else "unknown_operation"
+
+workflow = StateGraph(WorkflowState)
+workflow.add_node("units_router", units_router_node)
+workflow.add_node("kg_to_g_conversion", kg_to_g_conversion_node)
+workflow.add_node("unknown_operation_fallback", unknown_operation_fallback_node)
+workflow.add_node("terminal", terminal_node)
+workflow.add_edge(START, "units_router")
+workflow.add_conditional_edges("units_router", route_operation, {branches!r})
+workflow.add_edge("kg_to_g_conversion", "terminal")
+workflow.add_edge("unknown_operation_fallback", "terminal")
+workflow.add_edge("terminal", END)
+graph = workflow.compile()""",
+        ),
+        CellSpec(
+            cell_type="code",
+            section="execution",
+            content="""config = {"recursion_limit": 8}
+initial_state: WorkflowState = {"operation": "kg_to_g", "kilograms": 1.5}
+final_state = graph.invoke(initial_state, config)
+print(final_state)""",
+        ),
+        CellSpec(
+            cell_type="markdown",
+            section="troubleshooting",
+            content="## Troubleshooting\n\nUse a fresh input mapping with an operation and a finite quantity.",
+        ),
+    ]
+    return NotebookCompositionResult(
+        cells=cells,
+        dependency_plan=NotebookDependencyPlan(
+            packages=["langgraph"],
+            runtime_notes=[
+                "Install LangGraph in the kernel environment before running the notebook."
+            ],
+        ),
+        feedback=NotebookCompositionFeedback(
+            sections_built=[cell.section for cell in cells if cell.section],
+        ),
     )
 
 
