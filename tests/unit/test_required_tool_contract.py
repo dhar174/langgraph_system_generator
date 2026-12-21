@@ -658,6 +658,54 @@ def schema_validator(
         'workflow.add_conditional_edges("choose", _route_from_choose_0, '
         '{"budget": "calculate", "other": "other"})'
     )
+    keyword_path_map = branch_statement.replace(', {"budget":', ', path_map={"budget":')
+    equivalent = [cell.model_copy(deep=True) for cell in all_cells]
+    graph_cell = next(cell for cell in equivalent if branch_statement in cell.content)
+    graph_cell.content = graph_cell.content.replace(branch_statement, keyword_path_map)
+    equivalent_report = validate_cells(equivalent)
+    assert equivalent_report is not None and equivalent_report.passed
+
+    compile_call = "graph = workflow.compile("
+    for extra_edge, expected_code in (
+        (
+            'workflow.add_conditional_edges("terminal", lambda state: "other")',
+            "unproven_emitted_edges",
+        ),
+        (
+            'workflow.add_conditional_edges("choose", lambda state: "result")',
+            "unproven_emitted_edges",
+        ),
+        (
+            (
+                'workflow.add_conditional_edges("terminal", lambda state: "other", '
+                'path_map={"other": "other"})'
+            ),
+            "unproven_state_consumer",
+        ),
+        (
+            'workflow.add_conditional_edges("terminal", lambda state: "other", ["other"])',
+            "unproven_state_consumer",
+        ),
+        (
+            'workflow.add_edge("terminal", unknown_destination)',
+            "unproven_emitted_edges",
+        ),
+        ('workflow.set_finish_point("other")', "unproven_emitted_edges"),
+        (
+            'if True:\n    workflow.add_conditional_edges("terminal", lambda state: "other")',
+            "unproven_emitted_edges",
+        ),
+    ):
+        broken = [cell.model_copy(deep=True) for cell in all_cells]
+        graph_cell = next(cell for cell in broken if compile_call in cell.content)
+        graph_cell.content = graph_cell.content.replace(
+            compile_call, f"{extra_edge}\n{compile_call}", 1
+        )
+        failed = validate_cells(broken)
+        assert failed is not None and not failed.passed, extra_edge
+        assert failed.severity == "error"
+        assert expected_code in {item["code"] for item in failed.evidence["issues"]}
+
     for fragment in (
         "TOOLS_BY_ID =",
         "def validate_node(state: WorkflowState)",
@@ -697,6 +745,72 @@ def schema_validator(
     assert "unproven_state_consumer" in {
         issue["code"] for issue in failed.evidence["issues"]
     }
+    decorated = [cell.model_copy(deep=True) for cell in all_cells]
+    terminal = next(cell for cell in decorated if "def terminal_node(" in cell.content)
+    terminal.content = terminal.content.replace(
+        "def terminal_node(", "@unknown_wrapper\ndef terminal_node(", 1
+    )
+    failed = validate_cells(decorated)
+    assert failed is not None and not failed.passed
+    assert "unproven_state_consumer" in {
+        issue["code"] for issue in failed.evidence["issues"]
+    }
+    for node, expected in (
+        ("terminal", "unproven_state_consumer"),
+        ("result", "unproven_state_consumer"),
+        ("validate", "unproven_registered_tool_path"),
+    ):
+        broken = [cell.model_copy(deep=True) for cell in all_cells]
+        registration = f'workflow.add_node("{node}", {node}_node)'
+        graph_cell = next(cell for cell in broken if registration in cell.content)
+        graph_cell.content = graph_cell.content.replace(
+            registration,
+            f'{node}_node = lambda state: {{"remaining": 0}}\n{registration}',
+            1,
+        )
+        failed = validate_cells(broken)
+        assert failed is not None and not failed.passed
+        assert expected in {issue["code"] for issue in failed.evidence["issues"]}
+
+    middle_workflow = deepcopy(workflow)
+    middle_workflow["nodes"].append({"name": "middle", "purpose": "extra worker"})
+    middle_workflow["edges"] = [
+        edge
+        for edge in middle_workflow["edges"]
+        if edge != {"from": "calculate", "to": "validate"}
+    ] + [
+        {"from": "calculate", "to": "middle"},
+        {"from": "middle", "to": "validate"},
+    ]
+    middle_composition = await composer.compose_notebook(
+        NotebookPlan(title="Budget fixture", architecture_type="router"),
+        middle_workflow,
+        tools,
+        {"architecture_type": "router"},
+        tool_planning_feedback=planning_feedback,
+    )
+    for body, expected_pass in (
+        ("return {}", True),
+        ('return {"remaining": 0}', False),
+    ):
+        middle_cells = [cell.model_copy(deep=True) for cell in middle_composition.cells]
+        worker = next(
+            cell for cell in middle_cells if "def middle_node(" in cell.content
+        )
+        worker.content = f"def middle_node(state: WorkflowState) -> dict:\n    {body}\n"
+        notebook = NotebookFileComposer().build_notebook(middle_cells)
+        middle_report = RequiredToolContractRule().validate_candidate(
+            NotebookValidationContext.from_notebook("<fixture>", notebook),
+            expected_workflow=middle_workflow,
+            planned_tools=tools,
+        )
+        assert middle_report is not None and middle_report.passed is expected_pass
+        if not expected_pass:
+            assert any(
+                issue["code"] == "unproven_state_consumer"
+                and issue["field"] == "remaining"
+                for issue in middle_report.evidence["issues"]
+            )
     for original, replacement in (
         (
             branch_statement,

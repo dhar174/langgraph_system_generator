@@ -77,11 +77,139 @@ def _return_reads_field(function: ast.FunctionDef, field: str) -> bool:
     return False
 
 
+def _rebound_before_registration(
+    statements: list[ast.stmt], name: str, definition: int, registration: int
+) -> bool:
+    """Find top-level writes, including writes nested in control flow."""
+
+    class BindingFinder(ast.NodeVisitor):
+        rebound = False
+
+        def visit_Name(self, node: ast.Name) -> None:
+            if node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+                self.rebound = True
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            if node.name == name:
+                self.rebound = True
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            if node.name == name:
+                self.rebound = True
+            for decorator in node.decorator_list:
+                self.visit(decorator)
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            return None
+
+        def visit_alias(self, node: ast.alias) -> None:
+            if (node.asname or node.name.split(".")[0]) == name:
+                self.rebound = True
+
+        def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+            if node.name == name:
+                self.rebound = True
+            self.generic_visit(node)
+
+    finder = BindingFinder()
+    for statement in statements[definition + 1 : registration]:
+        finder.visit(statement)
+    return finder.rebound
+
+
+def _registered_handler_proven(
+    node: str,
+    registrations: Mapping[str, list[tuple[int, str]]],
+    functions: Mapping[str, list[tuple[int, ast.FunctionDef]]],
+    statements: list[ast.stmt],
+    graph_start: int,
+    graph_end: int,
+    expected: str | None = None,
+) -> bool:
+    bindings = registrations.get(node, [])
+    if len(bindings) != 1:
+        return False
+    registration, name = bindings[0]
+    definitions = functions.get(name, [])
+    if not definitions or not graph_start < registration < graph_end:
+        return False
+    definition, function = definitions[-1]
+    if (
+        definition >= registration
+        or function.decorator_list
+        or _rebound_before_registration(statements, name, definition, registration)
+    ):
+        return False
+    if expected is not None:
+        return name == f"{node}_node" and _same_function(function, expected)
+    body = function.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    return bool(
+        len(body) == 1
+        and isinstance(body[0], ast.Return)
+        and isinstance(body[0].value, ast.Dict)
+        and not body[0].value.keys
+    )
+
+
+def _producer_corridor_preserves_state(
+    graph: Mapping[str, Any],
+    producer: str,
+    consumer: str,
+    registrations: Mapping[str, list[tuple[int, str]]],
+    functions: Mapping[str, list[tuple[int, ast.FunctionDef]]],
+    statements: list[ast.stmt],
+    graph_start: int,
+    graph_end: int,
+    required_nodes: Mapping[str, str],
+) -> bool:
+    """Accept a single acyclic corridor of exact wrappers or empty updates."""
+    adjacency: dict[str, set[str]] = {}
+    for edge in graph.get("edges", []):
+        adjacency.setdefault(edge["from"], set()).add(edge["to"])
+    current = producer
+    seen = {producer}
+    while current != consumer:
+        successors = adjacency.get(current, set())
+        if len(successors) != 1:
+            return False
+        current = next(iter(successors))
+        if current in seen:
+            return False
+        seen.add(current)
+        if current == consumer:
+            return True
+        if not _registered_handler_proven(
+            current,
+            registrations,
+            functions,
+            statements,
+            graph_start,
+            graph_end,
+            required_nodes.get(current),
+        ):
+            return False
+    return True
+
+
 def _downstream_preserves_output(
     graph: Mapping[str, Any],
     consumer: str,
     registrations: Mapping[str, list[tuple[int, str]]],
     functions: Mapping[str, list[tuple[int, ast.FunctionDef]]],
+    statements: list[ast.stmt],
+    graph_start: int,
+    graph_end: int,
 ) -> bool:
     """Prove every emitted successor is a registered empty update through END."""
     adjacency: dict[str, set[str]] = {}
@@ -101,25 +229,8 @@ def _downstream_preserves_output(
         if node in seen:
             return False
         seen.add(node)
-        bindings = registrations.get(node, [])
-        if len(bindings) != 1:
-            return False
-        definitions = functions.get(bindings[0][1], [])
-        if not definitions or definitions[-1][0] >= bindings[0][0]:
-            return False
-        body = definitions[-1][1].body
-        if (
-            body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            body = body[1:]
-        if not (
-            len(body) == 1
-            and isinstance(body[0], ast.Return)
-            and isinstance(body[0].value, ast.Dict)
-            and not body[0].value.keys
+        if not _registered_handler_proven(
+            node, registrations, functions, statements, graph_start, graph_end
         ):
             return False
         successors = adjacency.get(node, set())
@@ -365,15 +476,48 @@ class RequiredToolContractRule(QAValidationRule):
         )
         registrations: dict[str, list[tuple[int, str]]] = {}
         actual_edges: list[tuple[int, str, str]] = []
+        unresolved_edges: list[tuple[int, str]] = []
+        edge_methods = {
+            "add_edge",
+            "add_conditional_edges",
+            "add_sequence",
+            "set_entry_point",
+            "set_conditional_entry_point",
+            "set_finish_point",
+        }
 
         def boundary(value: ast.AST) -> str | None:
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                return value.value
+                return {"__start__": "START", "__end__": "END"}.get(
+                    value.value, value.value
+                )
             if isinstance(value, ast.Name) and value.id in {"START", "END"}:
                 return value.id
             return None
 
+        def argument(call: ast.Call, index: int, name: str) -> ast.AST | None:
+            keywords = [item.value for item in call.keywords if item.arg == name]
+            if len(keywords) > 1 or (len(call.args) > index and keywords):
+                return None
+            return (
+                call.args[index]
+                if len(call.args) > index
+                else (keywords[0] if keywords else None)
+            )
+
         for index, statement in enumerate(statements):
+            for nested in ast.walk(statement):
+                if (
+                    isinstance(nested, ast.Call)
+                    and isinstance(nested.func, ast.Attribute)
+                    and isinstance(nested.func.value, ast.Name)
+                    and nested.func.value.id == "workflow"
+                    and nested.func.attr in edge_methods
+                    and not (
+                        isinstance(statement, ast.Expr) and statement.value is nested
+                    )
+                ):
+                    unresolved_edges.append((index, nested.func.attr))
             if isinstance(statement, ast.Assign) and isinstance(
                 statement.value, ast.Call
             ):
@@ -413,20 +557,68 @@ class RequiredToolContractRule(QAValidationRule):
                     and isinstance(call.func.value, ast.Name)
                     and call.func.value.id == "workflow"
                 ):
-                    if call.func.attr == "add_edge" and len(call.args) >= 2:
-                        source, target = boundary(call.args[0]), boundary(call.args[1])
-                        if source is not None and target is not None:
-                            actual_edges.append((index, source, target))
-                    if (
-                        call.func.attr == "add_conditional_edges"
-                        and len(call.args) >= 3
-                        and isinstance(call.args[2], ast.Dict)
-                    ):
-                        source = boundary(call.args[0])
-                        for value in call.args[2].values:
-                            target = boundary(value)
-                            if source is not None and target is not None:
-                                actual_edges.append((index, source, target))
+                    if call.func.attr in edge_methods - {
+                        "add_edge",
+                        "add_conditional_edges",
+                    }:
+                        unresolved_edges.append((index, call.func.attr))
+                    if call.func.attr == "add_edge":
+                        source_arg = argument(call, 0, "start_key")
+                        target_arg = argument(call, 1, "end_key")
+                        source_args = (
+                            source_arg.elts
+                            if isinstance(source_arg, (ast.List, ast.Tuple))
+                            else [source_arg]
+                        )
+                        sources = [
+                            boundary(item) if item else None for item in source_args
+                        ]
+                        target = boundary(target_arg) if target_arg else None
+                        if (
+                            len(call.args) > 2
+                            or any(
+                                item.arg not in {"start_key", "end_key"}
+                                for item in call.keywords
+                            )
+                            or not sources
+                            or any(source is None for source in sources)
+                            or target is None
+                        ):
+                            unresolved_edges.append((index, call.func.attr))
+                        else:
+                            actual_edges.extend(
+                                (index, source, target) for source in sources
+                            )
+                    if call.func.attr == "add_conditional_edges":
+                        source_arg = argument(call, 0, "source")
+                        path_arg = argument(call, 1, "path")
+                        path_map = argument(call, 2, "path_map")
+                        source = boundary(source_arg) if source_arg else None
+                        if isinstance(path_map, ast.Dict) and all(
+                            key is not None for key in path_map.keys
+                        ):
+                            destinations = path_map.values
+                        elif isinstance(path_map, (ast.List, ast.Tuple)):
+                            destinations = path_map.elts
+                        else:
+                            destinations = []
+                        targets = [boundary(value) for value in destinations]
+                        if (
+                            len(call.args) > 3
+                            or any(
+                                item.arg not in {"source", "path", "path_map"}
+                                for item in call.keywords
+                            )
+                            or source is None
+                            or path_arg is None
+                            or not targets
+                            or any(target is None for target in targets)
+                        ):
+                            unresolved_edges.append((index, call.func.attr))
+                        else:
+                            actual_edges.extend(
+                                (index, source, target) for target in targets
+                            )
         if (
             len(graph_builds) != 1
             or len(compiled) != 1
@@ -441,6 +633,11 @@ class RequiredToolContractRule(QAValidationRule):
                 if graph_builds and compiled and graph_builds[0] < index < compiled[0]
             ]
         }
+        graph_start = graph_builds[0] if graph_builds else -1
+        graph_end = compiled[0] if compiled else -1
+        for index, method in unresolved_edges:
+            if graph_start < index < graph_end:
+                issues.append({"code": "unproven_emitted_edges", "method": method})
 
         for tool in required:
             function_name = bindings.get(tool.tool_id)
@@ -500,20 +697,14 @@ class RequiredToolContractRule(QAValidationRule):
                     issues.append(
                         {"code": "tool_output_schema_unproven", "tool_id": tool.tool_id}
                     )
-            wrapper_name = f"{tool.node}_node"
-            wrappers = functions.get(wrapper_name, [])
-            node_bindings = registrations.get(tool.node, [])
-            if (
-                not wrappers
-                or not _same_function(
-                    wrappers[-1][1], required_tool_node_code(contract, tool.tool_id)
-                )
-                or len(node_bindings) != 1
-                or node_bindings[0][1] != wrapper_name
-                or wrappers[-1][0] >= node_bindings[0][0]
-                or not graph_builds
-                or not compiled
-                or not graph_builds[0] < node_bindings[0][0] < compiled[0]
+            if not _registered_handler_proven(
+                tool.node,
+                registrations,
+                functions,
+                statements,
+                graph_start,
+                graph_end,
+                required_tool_node_code(contract, tool.tool_id),
             ):
                 issues.append(
                     {"code": "unproven_registered_tool_path", "tool_id": tool.tool_id}
@@ -567,22 +758,42 @@ class RequiredToolContractRule(QAValidationRule):
             consumed = False
             if mapping.consumer_node is not None:
                 node = mapping.consumer_node
-                node_bindings = registrations.get(node, [])
-                definitions = functions.get(f"{node}_node", [])
                 consumed = bool(
-                    len(node_bindings) == 1
-                    and node_bindings[0][1] == f"{node}_node"
-                    and definitions
-                    and definitions[-1][0] < node_bindings[0][0]
-                    and _same_function(
-                        definitions[-1][1], required_state_consumer_code(contract, node)
+                    _registered_handler_proven(
+                        node,
+                        registrations,
+                        functions,
+                        statements,
+                        graph_start,
+                        graph_end,
+                        required_state_consumer_code(contract, node),
                     )
                     and _reachable(emitted_graph, producer.node, node)
                     and not _reachable(
                         emitted_graph, "START", node, avoid=producer.node
                     )
+                    and _producer_corridor_preserves_state(
+                        emitted_graph,
+                        producer.node,
+                        node,
+                        registrations,
+                        functions,
+                        statements,
+                        graph_start,
+                        graph_end,
+                        {
+                            tool.node: required_tool_node_code(contract, tool.tool_id)
+                            for tool in required
+                        },
+                    )
                     and _downstream_preserves_output(
-                        emitted_graph, node, registrations, functions
+                        emitted_graph,
+                        node,
+                        registrations,
+                        functions,
+                        statements,
+                        graph_start,
+                        graph_end,
                     )
                 )
                 if not consumed:

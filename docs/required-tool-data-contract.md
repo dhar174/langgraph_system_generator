@@ -78,10 +78,13 @@ generated consumer presents exactly its explicitly mapped state fields as a
 JSON string in `final_output` and in its `results` entry, including false
 validation values without interpreting them as success. Existing mappings
 without `consumer_node` retain their previous requirement for a proven
-downstream read. Static QA currently proves preservation after the generated
-consumer only along a single, non-reentrant emitted path whose downstream
-nodes return empty state updates through the terminal; other paths remain
-unproven and block qualification.
+downstream read. Static QA currently requires a single, non-reentrant emitted
+path from each producer to the generated consumer. Intermediate nodes must be
+exact required-tool wrappers or undecorated, unmodified nodes returning empty
+updates. After the consumer, the single path through the terminal must consist
+of undecorated, unmodified empty-update nodes. Unresolved emitted edges,
+other paths, and overwritten or rebound handlers remain unproven and block
+qualification.
 
 Static QA checks the final candidate's declared types, tool binding, node
 registration, emitted graph paths, mapped dataflow, and a downstream read of
