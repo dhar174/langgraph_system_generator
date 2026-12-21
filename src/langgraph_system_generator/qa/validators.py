@@ -1170,7 +1170,15 @@ class CanonicalGraphContractRule(QAValidationRule):
         if not schema:
             return None
 
-        actual = self._actual_graph_contract(tree)
+        router_source = None
+        if schema.get("composition_strategy") != "operation_router":
+            try:
+                router = canonical_router(schema)
+            except ValueError:
+                router = None
+            if router is not None:
+                router_source = router.source
+        actual = self._actual_graph_contract(tree, router_source=router_source)
         expected = self._expected_graph_contract(schema)
         issues: list[dict[str, object]] = []
         issues.extend(self._router_decision_issues(schema, tree, actual))
@@ -1295,7 +1303,9 @@ class CanonicalGraphContractRule(QAValidationRule):
                 return value
         return None
 
-    def _actual_graph_contract(self, tree: ast.Module) -> dict[str, object]:
+    def _actual_graph_contract(
+        self, tree: ast.Module, *, router_source: str | None = None
+    ) -> dict[str, object]:
         dict_assignments: dict[str, ast.Dict] = {}
         nodes: set[str] = set()
         direct_edges: set[tuple[str, str]] = set()
@@ -1317,7 +1327,9 @@ class CanonicalGraphContractRule(QAValidationRule):
                     for name in _target_names(target):
                         dict_assignments[name] = node.value
 
-        def _path_map_entries(path_map: ast.AST | None) -> list[tuple[str, str]]:
+        def _path_map_entries(
+            path_map: ast.AST | None, source: str
+        ) -> list[tuple[str, str]]:
             if isinstance(path_map, ast.Name):
                 path_map = dict_assignments.get(path_map.id)
             if not isinstance(path_map, ast.Dict):
@@ -1329,7 +1341,7 @@ class CanonicalGraphContractRule(QAValidationRule):
                 if label and target:
                     entries.append(
                         (
-                            self._normalize_branch_label(label),
+                            label if source == router_source else self._normalize_branch_label(label),
                             self._normalize_boundary(target),
                         )
                     )
@@ -1377,7 +1389,7 @@ class CanonicalGraphContractRule(QAValidationRule):
                 )
                 source = self._normalize_boundary(source)
                 conditional_sources.add(source)
-                for label, target in _path_map_entries(path_map):
+                for label, target in _path_map_entries(path_map, source):
                     route_entries.add((source, label, target))
                     route_destinations.add((source, target))
 
@@ -1404,7 +1416,7 @@ class CanonicalGraphContractRule(QAValidationRule):
                      and isinstance(assignment.value, ast.Dict)),
                     None,
                 )
-                entries = _path_map_entries(path_map)
+                entries = _path_map_entries(path_map, source)
                 if entries:
                     command_sources.add(source)
                 for label, target in entries:
@@ -1507,6 +1519,14 @@ class CanonicalGraphContractRule(QAValidationRule):
         return issues
 
     def _expected_graph_contract(self, schema: dict[str, object]) -> dict[str, object]:
+        router_source = None
+        if schema.get("composition_strategy") != "operation_router":
+            try:
+                router = canonical_router(schema)
+            except ValueError:
+                router = None
+            if router is not None:
+                router_source = router.source
         nodes = {
             str(node.get("name") or "").strip()
             for node in schema.get("nodes", []) or []
@@ -1557,7 +1577,7 @@ class CanonicalGraphContractRule(QAValidationRule):
                 conditional_routes.add(
                     (
                         source,
-                        self._normalize_branch_label(label),
+                        str(label) if source == router_source else self._normalize_branch_label(label),
                         self._normalize_boundary(target),
                     )
                 )

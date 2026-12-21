@@ -3,7 +3,8 @@
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
 from nbformat.v4 import new_code_cell, new_notebook
 
 from langgraph_system_generator.generator.agents import (
@@ -12,6 +13,7 @@ from langgraph_system_generator.generator.agents import (
 from langgraph_system_generator.generator.agents.notebook_composer import (
     NotebookComposer,
 )
+from langgraph_system_generator.generator.canonical_router import canonical_router
 from langgraph_system_generator.generator.graph_design_registry import (
     build_graph_exports,
     get_graph_design_registry,
@@ -334,6 +336,377 @@ async def test_full_notebook_composition_executes_canonical_router(monkeypatch):
     assert final["final_output"] == "result:technical_specialist"
     assert calls == ["classify", "technical_specialist"]
     assert _contract_report(composition.cells).passed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mechanism", ["conditional_edge", "command"])
+@pytest.mark.parametrize("include_router_role", [True, False])
+async def test_chatbot_nonentry_router_classifies_fresh_human_after_preprocessing(
+    monkeypatch, mechanism, include_router_role
+):
+    monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
+    schema = _schema(mechanism=mechanism)
+    schema["nodes"].insert(
+        0, {"name": "prepare_input", "purpose": "Prepare chatbot input"}
+    )
+    if not include_router_role:
+        schema["nodes"][1].pop("role")
+    schema["entry_point"] = "prepare_input"
+    schema["edges"].insert(0, {"from": "prepare_input", "to": "request_router"})
+    schema["checkpointing"] = True
+    design = {
+        "architecture_type": "router",
+        "nodes": schema["nodes"],
+        "state_schema": schema["state_schema"],
+        "graph_exports": {"schema": schema, "mermaid": "flowchart TD"},
+    }
+    composition = await NotebookComposer().compose_notebook(
+        notebook_plan=NotebookPlan(
+            title="Support chatbot",
+            sections=["Setup", "Workflow", "Execution"],
+            patterns_used=["router"],
+            architecture_type="router",
+        ),
+        workflow_design=design,
+        tools=[],
+        architecture={"architecture_type": "router", "justification": "Support"},
+    )
+
+    def decision(messages):
+        latest = messages[-1].content.rsplit("Latest user request:", 1)[-1]
+        return "technical" if "technical" in latest else "billing"
+
+    graph, calls, cells = _build(schema, decision=decision, cells=composition.cells)
+    config = {"configurable": {"thread_id": "chatbot"}}
+    first = list(
+        graph.stream(
+            {"messages": [HumanMessage(content="billing")]},
+            config,
+            stream_mode="updates",
+        )
+    )
+    assert [node for step in first for node in step] == [
+        "prepare_input",
+        "request_router",
+        "billing_specialist",
+        "terminal",
+    ]
+    assert isinstance(first[0]["prepare_input"]["messages"][-1], AIMessage)
+    assert first[1]["request_router"]["route"] == "billing"
+    assert first[2]["billing_specialist"]["final_output"] == (
+        "billing_specialist completed: prepare_input completed: billing"
+    )
+    assert first[3]["terminal"] is None
+
+    second = list(
+        graph.stream(
+            {"messages": [HumanMessage(content="technical")], "next_agent": "billing"},
+            config,
+            stream_mode="updates",
+        )
+    )
+    assert [node for step in second for node in step] == [
+        "prepare_input",
+        "request_router",
+        "technical_specialist",
+        "terminal",
+    ]
+    assert second[1]["request_router"]["route"] == "technical"
+    assert second[2]["technical_specialist"]["final_output"] == (
+        "technical_specialist completed: prepare_input completed: technical"
+    )
+    third = list(
+        graph.stream(
+            {
+                "messages": [
+                    SystemMessage(content="system"),
+                    ToolMessage(content="tool", tool_call_id="test"),
+                ]
+            },
+            config,
+            stream_mode="updates",
+        )
+    )
+    assert [node for step in third for node in step] == [
+        "prepare_input",
+        "request_router",
+        "unsupported_fallback",
+        "terminal",
+    ]
+    assert third[1]["request_router"]["route"] == "other"
+    assert calls == ["classify", "classify"]
+    assert _contract_report(cells).passed
+
+
+def test_ambiguous_role_free_nonentry_router_sources_are_rejected():
+    schema = _schema()
+    schema["nodes"][0].pop("role")
+    schema["nodes"][1].pop("role")
+    schema["nodes"].insert(0, {"name": "prepare_input", "purpose": "Prepare input"})
+    schema["entry_point"] = "prepare_input"
+    schema["edges"].insert(0, {"from": "prepare_input", "to": "request_router"})
+    schema["conditional_edges"].append(
+        {
+            "from": "billing_specialist",
+            "condition": "Continue",
+            "branches": {"done": "terminal"},
+        }
+    )
+    schema["conditional_edges"][0]["condition"] = "Select support"
+    result = GraphDesignResult.model_validate(schema)
+    issues = validate_graph_design(result, get_graph_design_registry().get("router"))
+    assert "invalid_router_contract" in {issue.code for issue in issues}
+
+
+def test_nonentry_tool_assistant_is_not_inferred_as_request_router():
+    schema = {
+        "architecture_type": "router",
+        "entry_point": "prepare",
+        "nodes": [
+            {"name": "prepare"},
+            {"name": "chat", "role": "assistant"},
+            {"name": "tools", "role": "tool_executor"},
+        ],
+        "conditional_edges": [
+            {"from": "chat", "branches": {"tools": "tools", "complete": "END"}}
+        ],
+    }
+    assert canonical_router(schema) is None
+
+
+@pytest.mark.asyncio
+async def test_chatbot_tool_loop_survives_canonical_router_composition(monkeypatch):
+    monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
+    tool_calls = []
+    model_calls = []
+
+    @tool
+    def calculator(a: int, b: int) -> int:
+        """Add two integers."""
+        tool_calls.append((a, b))
+        return a + b
+
+    schema = {
+        "architecture_type": "router",
+        "composition_strategy": "router_direct",
+        "nodes": [
+            {"name": "request_router", "role": "router", "purpose": "Route chatbot"},
+            {
+                "name": "chat",
+                "role": "assistant",
+                "purpose": "Use a calculator",
+                "required_tools": ["calculator"],
+            },
+            {"name": "tools", "role": "tool_executor", "purpose": "Execute tool calls"},
+            {
+                "name": "unsupported_fallback",
+                "role": "fallback",
+                "purpose": "Handle unsupported requests",
+            },
+            {"name": "terminal", "role": "terminal", "purpose": "Finish"},
+        ],
+        "edges": [
+            {"from": "tools", "to": "chat"},
+            {"from": "unsupported_fallback", "to": "terminal"},
+        ],
+        "conditional_edges": [
+            {
+                "from": "request_router",
+                "branches": {"math": "chat", "other": "unsupported_fallback"},
+            },
+            {
+                "from": "chat",
+                "branches": {"tools": "tools", "complete": "END"},
+                "guarded_cycle": True,
+            },
+        ],
+        "tool_reachability": [
+            {"tool_id": "calculator", "execution_path": "tool_node", "node": "tools"}
+        ],
+        "state_schema": {"messages": "Conversation messages"},
+        "entry_point": "request_router",
+        "terminal_nodes": ["chat", "terminal"],
+        "compiled_graph_variable": "graph",
+        "checkpointing": False,
+    }
+    design = {
+        "architecture_type": "router",
+        "nodes": schema["nodes"],
+        "state_schema": schema["state_schema"],
+        "tool_reachability": schema["tool_reachability"],
+        "graph_exports": {"schema": schema, "mermaid": "flowchart TD"},
+    }
+    composition = await NotebookComposer().compose_notebook(
+        notebook_plan=NotebookPlan(
+            title="Calculator chatbot",
+            sections=[],
+            patterns_used=["router"],
+            architecture_type="router",
+        ),
+        workflow_design=design,
+        tools=[],
+        architecture={"architecture_type": "router", "justification": "Support"},
+    )
+
+    class FakeModel:
+        def __init__(self):
+            self.classifier = False
+
+        def with_structured_output(self, schema):
+            self.classifier = True
+            return self
+
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            if self.classifier:
+                model_calls.append("classify")
+                return SimpleNamespace(route="math", reasoning="fixture")
+            model_calls.append("assistant")
+            if isinstance(messages[-1], ToolMessage):
+                return AIMessage(content="5")
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "calculator",
+                        "args": {"a": 2, "b": 3},
+                        "id": "call-1",
+                        "type": "tool_call",
+                    }
+                ],
+            )
+
+    namespace = {"make_llm": lambda **kwargs: FakeModel(), "TOOLS": [calculator]}
+    for cell in composition.cells:
+        if cell.cell_type == "code" and cell.section in {"state", "nodes", "graph"}:
+            exec(compile(cell.content, "<chatbot tool graph>", "exec"), namespace)
+    updates = list(
+        namespace["graph"].stream(
+            {"messages": [HumanMessage(content="add 2 and 3")]}, stream_mode="updates"
+        )
+    )
+    assert [node for step in updates for node in step] == [
+        "request_router",
+        "chat",
+        "tools",
+        "chat",
+    ]
+    assert updates[-1]["chat"]["final_response"] == "5"
+    assert tool_calls == [(2, 3)]
+    assert model_calls == ["classify", "assistant", "assistant"]
+    assert _contract_report(composition.cells).passed
+
+
+@pytest.mark.asyncio
+async def test_chatbot_verifier_survives_canonical_router_composition(monkeypatch):
+    monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
+    schema = _schema()
+    schema["nodes"] = [
+        schema["nodes"][0],
+        {
+            "name": "historical_verifier",
+            "role": "reviewer",
+            "purpose": "Verify chatbot realism",
+        },
+        {
+            "name": "revision_handler",
+            "role": "reviewer",
+            "purpose": "Revise the response",
+        },
+        schema["nodes"][3],
+        schema["nodes"][4],
+    ]
+    schema["conditional_edges"] = [
+        {
+            "from": "request_router",
+            "branches": {
+                "review": "historical_verifier",
+                "other": "unsupported_fallback",
+            },
+        },
+        {
+            "from": "historical_verifier",
+            "branches": {"accept": "terminal", "revise": "revision_handler"},
+        },
+    ]
+    schema["edges"] = [
+        {"from": "revision_handler", "to": "terminal"},
+        {"from": "unsupported_fallback", "to": "terminal"},
+    ]
+    design = {
+        "architecture_type": "router",
+        "nodes": schema["nodes"],
+        "state_schema": schema["state_schema"],
+        "graph_exports": {"schema": schema, "mermaid": "flowchart TD"},
+    }
+    composition = await NotebookComposer().compose_notebook(
+        notebook_plan=NotebookPlan(
+            title="History chatbot",
+            sections=[],
+            patterns_used=["router"],
+            architecture_type="router",
+        ),
+        workflow_design=design,
+        tools=[],
+        architecture={"architecture_type": "router", "justification": "Review"},
+    )
+    graph, calls, cells = _build(schema, decision="review", cells=composition.cells)
+    updates = list(
+        graph.stream(
+            {"messages": [HumanMessage(content="hello")]}, stream_mode="updates"
+        )
+    )
+    assert [node for step in updates for node in step] == [
+        "request_router",
+        "historical_verifier",
+        "terminal",
+    ]
+    assert updates[1]["historical_verifier"]["verification_passed"] is True
+    assert updates[1]["historical_verifier"]["final_response"] == "hello"
+    assert calls == ["classify"]
+    assert _contract_report(cells).passed
+
+
+@pytest.mark.parametrize(
+    ("decision", "target"),
+    [("__end__", "billing_specialist"), ("END", "technical_specialist")],
+)
+def test_boundary_like_labels_stay_distinct_from_destination_sentinels(
+    decision, target
+):
+    schema = _schema()
+    schema["conditional_edges"][0]["branches"] = {
+        "__end__": "billing_specialist",
+        "END": "technical_specialist",
+        "other": "unsupported_fallback",
+    }
+    graph, calls, cells = _build(schema, decision=decision)
+    updates = list(
+        graph.stream(
+            {"messages": [HumanMessage(content="help")]}, stream_mode="updates"
+        )
+    )
+    assert [node for step in updates for node in step] == [
+        "request_router",
+        target,
+        "terminal",
+    ]
+    assert updates[1][target]["final_output"] == f"result:{target}"
+    assert calls == ["classify", target]
+    assert _contract_report(cells).passed
+    corrupted = _contract_report(
+        cells,
+        lambda code: code.replace(
+            '"__end__": "billing_specialist"',
+            '"END": "billing_specialist"',
+        ),
+    )
+    assert not corrupted.passed
+    assert "missing_conditional_routes" in {
+        issue["code"] for issue in corrupted.evidence["issues"]
+    }
 
 
 def _contract_report(cells, transform=lambda content: content):

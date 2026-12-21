@@ -1628,6 +1628,21 @@ Generate the complete Python function implementation."""
             workflow_design,
             notebook_plan,
         )
+        schema = self._canonical_graph_schema(workflow_design)
+        router_contract = (
+            canonical_router(schema) if architecture_type == "router" and schema else None
+        )
+        canonical_cells: dict[str, CellSpec] = {}
+        if is_chatbot_workflow and router_contract is not None:
+            nodes = [node for node in schema.get("nodes", []) if isinstance(node, dict)]
+            generated = self._create_canonical_router_nodes(schema, router_contract)
+            generated_names = [router_contract.source] + [
+                str(node.get("name") or "").strip()
+                for node in nodes
+                if str(node.get("name") or "").strip()
+                and str(node.get("name") or "").strip() != router_contract.source
+            ]
+            canonical_cells = dict(zip(generated_names, generated))
         if is_chatbot_workflow:
             nodes = self._with_required_pattern_scaffold_nodes(
                 nodes,
@@ -1655,6 +1670,16 @@ Generate the complete Python function implementation."""
             cells.extend(pattern_cells)
         elif is_chatbot_workflow:
             for node in nodes:
+                name = str(node.get("name") or "").strip()
+                role = str(node.get("role") or "").strip().lower()
+                structural = role in {"terminal", "finish", "final", "structural"} or (
+                    not role and name.lower() in {"terminal", "finish"}
+                )
+                if router_contract is not None and (
+                    name == router_contract.source or structural
+                ) and name in canonical_cells:
+                    cells.append(canonical_cells[name])
+                    continue
                 cells.append(
                     CellSpec(
                         cell_type="code",
@@ -1663,6 +1688,7 @@ Generate the complete Python function implementation."""
                             workflow_design,
                             reason="Chatbot workflows use deterministic contract nodes for memory, verifier, and revision semantics.",
                             feedback=feedback,
+                            canonical_chatbot_router=router_contract is not None,
                         ),
                         section="nodes",
                     )
@@ -1801,6 +1827,7 @@ Generate the complete Python function implementation."""
         *,
         reason: str | None = None,
         feedback: NotebookCompositionFeedback | None = None,
+        canonical_chatbot_router: bool = False,
     ) -> str:
         """Generate deterministic fallback node implementation.
 
@@ -1868,7 +1895,11 @@ Generate the complete Python function implementation."""
             '    if not isinstance(last_content, str):',
             '        last_content = ""',
             f'    node_summary = {node_name_literal} + " completed: " + (last_content or {node_purpose_literal})',
-            '    updates["messages"] = messages + [HumanMessage(content=node_summary)]',
+            (
+                '    updates["messages"] = [AIMessage(content=node_summary)]'
+                if canonical_chatbot_router
+                else '    updates["messages"] = messages + [HumanMessage(content=node_summary)]'
+            ),
         ]
         written_state_fields: set[str] = {"messages"}
 
@@ -2136,7 +2167,7 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
     \"\"\"
     {safe_node_purpose}
     \"\"\"
-    from langchain_core.messages import HumanMessage
+    from langchain_core.messages import {"AIMessage" if canonical_chatbot_router else "HumanMessage"}
 {chr(10).join(update_lines)}"""
 
     @staticmethod
@@ -2603,7 +2634,7 @@ def {source_id}_node(state: WorkflowState):
     valid_routes = {labels!r}
     fallback = {fallback}
     messages = state.get("messages") or []
-    latest = messages[-1] if messages else None
+    latest = next((message for message in reversed(messages) if isinstance(message, HumanMessage)), None)
     message_id = getattr(latest, "id", None)
     fresh_message = isinstance(latest, HumanMessage) and (
         not message_id or message_id != state.get("last_routed_message_id")
@@ -2620,7 +2651,7 @@ def {source_id}_node(state: WorkflowState):
                     "If no declared route fits, choose " + {no_match!r} + ". "
                     "Routes:\\n" + {route_help!r} + "\\nFallback: " + str(fallback))),
                 HumanMessage(content="Recent conversation:\\n" + history +
-                             "\\nLatest user request: " + str(messages[-1].content)),
+                             "\\nLatest user request: " + str(latest.content)),
             ])
             selected_route = decision.route
             reasoning = decision.reasoning
@@ -2938,7 +2969,11 @@ def {identifier}_node(state: WorkflowState) -> dict:
             dedupe_target: bool = False,
         ) -> None:
             spec = _route_spec(source)
-            key = _branch_key(label)
+            key = (
+                str(label or "").strip()
+                if router_contract is not None and source == router_contract.source
+                else _branch_key(label)
+            )
             target_value = _branch_target(target)
             if dedupe_target and target_value in spec["target_values"]:
                 return

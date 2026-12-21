@@ -41,13 +41,24 @@ def canonical_router(schema: dict[str, Any]) -> CanonicalRouter | None:
     router_roles = [
         name for name, role in roles.items() if role == "router" and name in sources
     ]
+    eligible_sources = {
+        source
+        for source in sources
+        if source in roles and roles[source] in {"", "router"}
+    }
     entry = str(schema.get("entry_point") or "")
     if len(router_roles) > 1:
         raise ValueError("Router architecture declares multiple decision sources.")
     if len(router_roles) == 1:
         source = router_roles[0]
-    elif not router_roles and entry in sources:
+    elif entry in eligible_sources:
         source = entry
+    elif len(eligible_sources) == 1:
+        source = next(iter(eligible_sources))
+    elif len(eligible_sources) > 1:
+        raise ValueError(
+            "Router architecture has ambiguous role-free decision sources."
+        )
     else:
         return None
 
