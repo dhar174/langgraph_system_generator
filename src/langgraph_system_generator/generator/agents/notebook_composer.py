@@ -66,11 +66,8 @@ from langgraph_system_generator.notebook.required_tool_execution import (
 )
 from langgraph_system_generator.utils.error_handling import GenerationError, safe_exception_summary
 from langgraph_system_generator.utils.config import ModelConfig, settings
-from langgraph_system_generator.utils.model_compatibility import (
-    LUNA_MODEL,
-    OPENAI_BASE_URL,
-    OPENAI_MODEL_PROFILES,
-)
+from langgraph_system_generator.notebook.templates import runtime_model_options_source
+from langgraph_system_generator.utils.model_compatibility import OPENAI_BASE_URL
 
 
 _T = TypeVar("_T")
@@ -1038,25 +1035,22 @@ else:
         config_lines.extend(
             [
                 "",
+                runtime_model_options_source(),
+                "",
                 "def make_llm(",
                 "    *,",
                 "    model: str = MODEL,",
                 "    temperature: float = TEMPERATURE,",
                 "    max_tokens: int | None = MAX_TOKENS,",
+                "    reasoning_effort: str | None = REASONING_EFFORT,",
                 "):",
                 '    """Construct a ChatOpenAI client from notebook-level settings."""',
-                "    kwargs: dict[str, object] = {",
-                '        "model": model,',
-                "    }",
-                f"    if model in {tuple(OPENAI_MODEL_PROFILES)!r} and not CUSTOM_LLM_PROVIDER and API_BASE in ({OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}):",
-                "        kwargs.update(",
-                "            use_responses_api=True,",
-                '            output_version="responses/v1",',
-                "        )",
-                f"        if model == {LUNA_MODEL!r}:",
-                '            kwargs["reasoning"] = {"effort": "low"}',
-                "    else:",
-                '        kwargs["temperature"] = temperature',
+                "    kwargs = _runtime_model_options(",
+                "        model,",
+                f"        first_party=not CUSTOM_LLM_PROVIDER and API_BASE in ({OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}),",
+                "        reasoning_effort=reasoning_effort,",
+                "        temperature=temperature,",
+                "    )",
                 "    if not API_BASE:",
                 '        raise ValueError("Set LNF_NOTEBOOK_API_BASE for this provider.")',
                 "    parsed = urlsplit(API_BASE)",

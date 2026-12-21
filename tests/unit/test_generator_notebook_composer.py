@@ -166,10 +166,16 @@ class InvalidPythonLLM(DummyLLM):
 
 
 @pytest.mark.parametrize(
-    ("model", "expected_reasoning"),
-    [("gpt-6.2-sol", None), ("gpt-6-luna", {"effort": "low"})],
+    ("model", "runtime_model", "runtime_effort", "expected_reasoning"),
+    [
+        ("gpt-6.3-astra", None, None, None),
+        ("gpt-6-luna", None, None, {"effort": "low"}),
+        ("gpt-6.3-astra", "gpt-6.1-terra", "none", {"effort": "none"}),
+    ],
 )
-def test_generation_controls_do_not_leak_into_notebook_runtime(monkeypatch, model, expected_reasoning):
+def test_generation_controls_do_not_leak_into_notebook_runtime(
+    monkeypatch, model, runtime_model, runtime_effort, expected_reasoning
+):
     import langchain_openai
 
     captured = []
@@ -189,10 +195,19 @@ def test_generation_controls_do_not_leak_into_notebook_runtime(monkeypatch, mode
             received.update(kwargs)
 
     monkeypatch.setattr(langchain_openai, "ChatOpenAI", RuntimeLLM)
+    for name, value in {
+        "LNF_NOTEBOOK_MODEL": runtime_model,
+        "LNF_NOTEBOOK_REASONING_EFFORT": runtime_effort,
+    }.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     namespace = {}
     exec(compile(code, "<generated-config>", "exec"), namespace)
     namespace["make_llm"]()
-    assert received["model"] == model and received["use_responses_api"] is True
+    assert received["model"] == (runtime_model or model)
+    assert received["use_responses_api"] is True
     assert received.get("reasoning") == expected_reasoning
     assert "temperature" not in received and "max_tokens" not in received
 

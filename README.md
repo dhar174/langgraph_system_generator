@@ -414,8 +414,9 @@ from omission.
 Optional `max_tokens` / `--max-tokens` limits each generation model response,
 including reasoning tokens. The four profiles allow up to 128000; HTTP and
 durable requests for other models retain their 32768 limit. An omitted value
-uses the provider default. These generation effort and token settings do not
-configure model calls in the generated notebook. See the official [model
+uses the provider default. Generated notebooks have separate runtime settings.
+Set `LNF_NOTEBOOK_MODEL` and `LNF_NOTEBOOK_REASONING_EFFORT` to override their
+runtime defaults. See the official [model
 catalog](https://developers.openai.com/api/docs/models) and [reasoning
 guide](https://developers.openai.com/api/docs/guides/reasoning).
 
