@@ -1696,7 +1696,9 @@ Generate the complete Python function implementation."""
         canonical_cells: dict[str, CellSpec] = {}
         if is_chatbot_workflow and router_contract is not None:
             nodes = [node for node in schema.get("nodes", []) if isinstance(node, dict)]
-            generated = self._create_canonical_router_nodes(schema, router_contract)
+            generated = self._create_canonical_router_nodes(
+                schema, router_contract, chatbot=True
+            )
             generated_names = [router_contract.source] + [
                 str(node.get("name") or "").strip()
                 for node in nodes
@@ -1733,8 +1735,9 @@ Generate the complete Python function implementation."""
             for node in nodes:
                 name = str(node.get("name") or "").strip()
                 role = str(node.get("role") or "").strip().lower()
-                structural = role in {"terminal", "finish", "final", "structural"} or (
-                    not role and name.lower() in {"terminal", "finish"}
+                structural = (
+                    role in {"terminal", "finish", "final", "finalizer", "structural"}
+                    or (not role and name.lower() in {"terminal", "finish"})
                 )
                 if router_contract is not None and (
                     name == router_contract.source
@@ -2663,7 +2666,11 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
         return cells
 
     def _create_canonical_router_nodes(
-        self, schema: Dict[str, Any], contract: CanonicalRouter
+        self,
+        schema: Dict[str, Any],
+        contract: CanonicalRouter,
+        *,
+        chatbot: bool = False,
     ) -> List[CellSpec]:
         """Generate the declared decision writer and every canonical node."""
         source_id = self._safe_node_identifier(contract.source, "router")
@@ -2693,6 +2700,15 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
         command_import = (
             "from langgraph.types import Command\n"
             if contract.mechanism == "command"
+            else ""
+        )
+        chatbot_reset = (
+            '''    if fresh_message:
+        for output_field in ("draft_response", "final_response", "revised_response"):
+            if output_field in state:
+                updates[output_field] = ""
+'''
+            if chatbot
             else ""
         )
         router_code = f'''from typing import Literal
@@ -2741,6 +2757,7 @@ def {source_id}_node(state: WorkflowState):
     updates = {{"route": selected_route, "route_reasoning": reasoning,
                "route_history": [selected_route], "results": Overwrite({{}}),
                "final_output": "", "next_agent": route_targets[selected_route]}}
+{chatbot_reset}\
     if fresh_message and message_id:
         updates["last_routed_message_id"] = message_id
     {return_statement}'''
@@ -2753,8 +2770,9 @@ def {source_id}_node(state: WorkflowState):
                 continue
             role = str(node.get("role") or "").strip().lower()
             identifier = self._safe_node_identifier(name, "node")
-            if role in {"terminal", "finish", "final", "structural"} or (
-                not role and name.lower() in {"terminal", "finish"}
+            if (
+                role in {"terminal", "finish", "final", "finalizer", "structural"}
+                or (not role and name.lower() in {"terminal", "finish"})
             ):
                 code = f'''def {identifier}_node(state: WorkflowState) -> dict:
     """Preserve the preceding node's output while ending this graph."""

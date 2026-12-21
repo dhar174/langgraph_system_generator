@@ -359,6 +359,121 @@ async def test_chatbot_aggregator_preserves_specialist_result(monkeypatch, role)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mechanism", ["conditional_edge", "command"])
+async def test_fresh_chatbot_turn_clears_previous_outputs_but_keeps_memory(
+    monkeypatch, mechanism
+):
+    monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
+    schema = _schema(mechanism=mechanism)
+    schema["nodes"] = [
+        {
+            "name": "request_router",
+            "role": "router",
+            "purpose": "Route chatbot requests",
+        },
+        {"name": "chat", "role": "direct_specialist", "purpose": "Chatbot response"},
+        {"name": "terminal", "role": "terminal", "purpose": "Finish"},
+    ]
+    schema["state_schema"] = {
+        "messages": "Conversation",
+        "revised_response": "Revised answer",
+    }
+    schema["edges"] = [{"from": "chat", "to": "terminal"}]
+    schema["conditional_edges"][0]["branches"] = {"chat": "chat", "stop": "END"}
+    if mechanism == "command":
+        schema["command_routes"][0]["destinations"] = ["chat", "END"]
+    schema["terminal_nodes"] = ["request_router", "terminal"]
+    schema["checkpointing"] = True
+    design = {
+        "architecture_type": "router",
+        "nodes": schema["nodes"],
+        "state_schema": schema["state_schema"],
+        "graph_exports": {"schema": schema, "mermaid": "flowchart TD"},
+    }
+    composition = await NotebookComposer().compose_notebook(
+        notebook_plan=NotebookPlan(
+            title="Support chatbot",
+            sections=[],
+            patterns_used=["router"],
+            architecture_type="router",
+        ),
+        workflow_design=design,
+        tools=[],
+        architecture={"architecture_type": "router", "justification": "Support"},
+    )
+
+    def decision(messages):
+        latest = messages[-1].content.rsplit("Latest user request:", 1)[-1]
+        return "stop" if latest.strip() == "stop" else "chat"
+
+    graph, calls, _ = _build(schema, decision=decision, cells=composition.cells)
+    config = {"configurable": {"thread_id": "chat-output-reset"}}
+    first = graph.invoke({"messages": [HumanMessage(content="hello")]}, config)
+    assert first["final_response"] == "chat completed: hello"
+    assert first["draft_response"] == "chat completed: hello"
+    assert first["memory_summary"]
+    assert first["persona_profile"]
+    unchanged = graph.invoke({"messages": []}, config)
+    assert unchanged["final_response"] == first["final_response"]
+    assert unchanged["draft_response"] == first["draft_response"]
+    graph.update_state(config, {"revised_response": "previous revision"})
+    second = graph.invoke({"messages": [HumanMessage(content="stop")]}, config)
+    assert second["route"] == "stop"
+    assert second["final_response"] == ""
+    assert second["draft_response"] == ""
+    assert second["revised_response"] == ""
+    assert second["memory_summary"] == first["memory_summary"]
+    assert second["persona_profile"] == first["persona_profile"]
+    assert calls == ["classify", "classify"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chatbot", [False, True])
+async def test_declared_finalizer_is_structural_passthrough(monkeypatch, chatbot):
+    monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
+    schema = _schema()
+    schema["nodes"][-1]["role"] = "finalizer"
+    if chatbot:
+        schema["nodes"][0]["purpose"] = "Route chatbot requests"
+    design = {
+        "architecture_type": "router",
+        "nodes": schema["nodes"],
+        "state_schema": schema["state_schema"],
+        "graph_exports": {"schema": schema, "mermaid": "flowchart TD"},
+    }
+    composition = await NotebookComposer().compose_notebook(
+        notebook_plan=NotebookPlan(
+            title="Support chatbot" if chatbot else "Support router",
+            sections=[],
+            patterns_used=["router"],
+            architecture_type="router",
+        ),
+        workflow_design=design,
+        tools=[],
+        architecture={"architecture_type": "router", "justification": "Support"},
+    )
+    graph, calls, _ = _build(schema, decision="billing", cells=composition.cells)
+    updates = list(
+        graph.stream(
+            {"messages": [HumanMessage(content="hello")]}, stream_mode="updates"
+        )
+    )
+    assert [node for step in updates for node in step] == [
+        "request_router",
+        "billing_specialist",
+        "terminal",
+    ]
+    expected = (
+        "billing_specialist completed: hello"
+        if chatbot
+        else "result:billing_specialist"
+    )
+    assert updates[1]["billing_specialist"]["final_output"] == expected
+    assert updates[2]["terminal"] is None
+    assert calls == (["classify"] if chatbot else ["classify", "billing_specialist"])
+
+
+@pytest.mark.asyncio
 async def test_full_notebook_composition_executes_canonical_router(monkeypatch):
     monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
     schema = _schema()
