@@ -16,6 +16,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.notebook_composer_registry import (
     CanonicalRoutePreludeBuilder,
     NotebookComposerContext,
@@ -586,6 +587,8 @@ class NotebookComposer:
         tools: List[Dict[str, Any]],
         architecture: Dict[str, Any],
         tool_planning_feedback: ToolPlanningFeedback | None = None,
+        *,
+        generation_intent: GenerationIntent | None = None,
     ) -> NotebookCompositionResult:
         """Generate complete notebook cells plus composition metadata.
 
@@ -598,6 +601,10 @@ class NotebookComposer:
         Returns:
             Structured notebook composition output
         """
+        # Work with a local copy; the intake sidecar is read-only context.
+        workflow_design = dict(workflow_design)
+        if generation_intent is not None:
+            workflow_design["_generation_intent"] = generation_intent.model_dump_json()
         # Ensure architecture_type is in workflow_design for pattern selection
         if (
             "architecture_type" not in workflow_design
@@ -616,6 +623,7 @@ class NotebookComposer:
             workflow_design=workflow_design,
             tools=tools,
             architecture=architecture,
+            generation_intent=generation_intent,
             dependency_plan=dependency_plan,
             feedback=feedback,
             tool_planning_feedback=(
@@ -1312,9 +1320,12 @@ class WorkflowState(MessagesState):
             executable: bool,
         ) -> tuple[str, NotebookCompositionFeedback]:
             tool_feedback = NotebookCompositionFeedback()
+            intent_context = (workflow_design or {}).get("_generation_intent")
+            intent_kwargs = {"intent_context": intent_context} if intent_context else {}
             tool_code = await self._generate_tool_implementation(
                 tool,
                 feedback=tool_feedback,
+                **intent_kwargs,
             )
             if not executable:
                 tool_code = self._as_utility_helper_code(tool_code)
@@ -1360,6 +1371,7 @@ tool_node = ToolNode(TOOLS, handle_tool_errors=True)"""
         tool: Dict[str, Any],
         *,
         feedback: NotebookCompositionFeedback | None = None,
+        intent_context: str | None = None,
     ) -> str:
         """Generate tool implementation using LLM.
 
@@ -1407,6 +1419,7 @@ Return ONLY the Python function code, nothing else."""
 Purpose: {tool_purpose}
 Category: {tool_category}
 Configuration: {tool_config}
+Intake intent (advisory): {intent_context or "not available"}
 
 Generate the complete Python function implementation."""
             )
@@ -1725,6 +1738,8 @@ Purpose: {node_purpose}
 
 State Schema:
 {state_info}
+
+Intake intent (advisory): {workflow_design.get("_generation_intent", "not available")}
 
 Generate the complete Python function implementation."""
             )

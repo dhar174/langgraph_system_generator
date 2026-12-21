@@ -11,6 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.intent import normalize_generation_intent
 from langgraph_system_generator.generator.state import (
     build_constraint_type_registry,
     Constraint,
@@ -89,8 +90,26 @@ class RequirementsAnalyst:
                 '      "explanation": "why this constraint was extracted"\n'
                 "    }\n"
                 "  ],\n"
-                '  "clarification_questions": ["question to ask only if needed"]\n'
+                '  "clarification_questions": ["question to ask only if needed"],\n'
+                '  "intent": {\n'
+                '    "artifact_kind": {"value": null, "status": "unknown", "source": null},\n'
+                '    "runtime_kind": "unknown",\n'
+                '    "application_objective": {"value": null, "status": "unknown", "source": null},\n'
+                '    "inputs": {"items": [], "status": "unknown"},\n'
+                '    "outputs": {"items": [], "status": "unknown"},\n'
+                '    "explicit_constraints": {"items": [], "status": "unknown"},\n'
+                '    "required_capabilities": {"items": [], "status": "unknown"},\n'
+                '    "success_scenarios": {"items": [], "status": "unknown"},\n'
+                '    "runtime_credential_need": {"value": null, "status": "unknown", "source": null},\n'
+                '    "requested_architecture": {"value": null, "status": "unknown", "source": null},\n'
+                '    "inferred_strategy": {"value": null, "status": "unknown", "source": null}\n'
+                '  }\n'
                 "}\n\n"
+                'FACT is {"value": "short description or null", "status": "explicit|assumed|ambiguous|unknown|unavailable", "source": {"role": "user|assistant|system", "turn": 1} or null}.\n'
+                'FACTS is {"items": [FACT], "status": "explicit|assumed|ambiguous|unknown|unavailable"}; use [] for unknown or unavailable.\n'
+                "Use at most 12 items per list and 300 characters per value. Only mark user-specified facts explicit and cite their actual 1-based dialog turn; do not include credentials or raw dialog.\n"
+                "Use runtime_kind application, notebook_authoring, or unknown. Separate the notebook deliverable from what its application does at runtime. An assistant that generates notebooks is a different runtime objective.\n"
+                "The generated runtime's credential need is separate from the generation provider: value must be required or not_required; use status unknown and null when not specified. Do not infer an architecture from the word notebook.\n"
                 "Rules:\n"
                 "- Use only the available constraint types listed above.\n"
                 "- Omit any constraint type that is not justified by the prompt.\n"
@@ -336,6 +355,7 @@ class RequirementsAnalyst:
         fallback_used = False
         fallback_reason: str | None = None
         clarification_questions: List[str] = []
+        constraints_data: Any = None
 
         try:
             constraints_data = extract_json_from_llm_response(
@@ -363,7 +383,12 @@ class RequirementsAnalyst:
             fallback_reason=fallback_reason,
             clarification_questions=clarification_questions,
         )
-        return RequirementsAnalysis(constraints=constraints, feedback=feedback)
+        intent = normalize_generation_intent(
+            prompt,
+            payload=constraints_data.get("intent") if isinstance(constraints_data, dict) else None,
+            unavailable=not isinstance(constraints_data, dict) or constraints_data.get("intent") is None,
+        )
+        return RequirementsAnalysis(constraints=constraints, feedback=feedback, generation_intent=intent)
 
     async def analyze_dialog(
         self,
@@ -398,6 +423,7 @@ class RequirementsAnalyst:
         fallback_used = False
         fallback_reason: str | None = None
         clarification_questions: List[str] = []
+        constraints_data: Any = None
 
         try:
             constraints_data = extract_json_from_llm_response(
@@ -436,4 +462,10 @@ class RequirementsAnalyst:
             clarification_questions=clarification_questions,
             constraint_changes=changes,
         )
-        return RequirementsAnalysis(constraints=constraints, feedback=feedback)
+        intent = normalize_generation_intent(
+            "",
+            normalized_messages,
+            payload=constraints_data.get("intent") if isinstance(constraints_data, dict) else None,
+            unavailable=not isinstance(constraints_data, dict) or constraints_data.get("intent") is None,
+        )
+        return RequirementsAnalysis(constraints=constraints, feedback=feedback, generation_intent=intent)

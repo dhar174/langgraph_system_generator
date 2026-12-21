@@ -14,6 +14,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.architecture_registry import (
     ArchitectureRegistry,
     get_default_architecture_registry,
@@ -87,6 +88,7 @@ class ArchitectureSelector:
         docs_context: List[DocSnippet],
         *,
         mode: str | None = None,
+        generation_intent: GenerationIntent | None = None,
     ) -> ArchitectureSelectionResult:
         """Select router vs subagents vs hybrid vs autoagent pattern."""
 
@@ -143,6 +145,9 @@ Return a JSON object with this structure:
         user_message = HumanMessage(
             content=f"""Requirements:
 {constraints_text}
+
+Intake intent (advisory, distinguish deliverable from runtime):
+{generation_intent.model_dump_json() if generation_intent else "not available"}
 
 Documentation Context:
 {docs_text}

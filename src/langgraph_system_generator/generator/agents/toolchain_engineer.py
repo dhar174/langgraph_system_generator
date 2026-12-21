@@ -11,6 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.state import (
     Constraint,
     ToolPlanningFeedback,
@@ -602,7 +603,8 @@ class ToolchainEngineer:
         return deduplicated_tools
 
     async def plan_tools(
-        self, workflow_design: Dict[str, Any], constraints: List[Constraint]
+        self, workflow_design: Dict[str, Any], constraints: List[Constraint], *,
+        generation_intent: GenerationIntent | None = None,
     ) -> ToolPlanningResult:
         """Select tools needed for the workflow.
 
@@ -666,6 +668,9 @@ Return a JSON array:
 
 Requirements:
 {constraints_text}
+
+Intake intent (advisory):
+{generation_intent.model_dump_json() if generation_intent else "not available"}
 
 Identify needed tools."""
         )

@@ -18,6 +18,9 @@ from time import perf_counter
 from typing import Any, Dict, List, Literal, TypedDict
 
 import langgraph_system_generator.constants as constants_module
+from langgraph_system_generator.generator.intent import (
+    normalize_generation_intent, project_context_pack, project_generation_intent,
+)
 from langgraph_system_generator.generator.state import (
     ArchitectureFeedback,
     build_constraint_type_registry,
@@ -126,10 +129,12 @@ def _build_cli_context_pack(
     *,
     architecture_type: str | None = None,
     generation_mode: GenerationMode = "stub",
+    generation_intent=None,
 ) -> GenerationContextPack:
     """Build the CLI/API generation context pack for shortcut paths."""
 
     return GenerationContextPack(
+        generation_intent=generation_intent,
         request={
             "prompt_excerpt": prompt[:500],
             "generation_mode": generation_mode,
@@ -1459,7 +1464,9 @@ def _build_stub_result(
             )
         )
 
+    intent = normalize_generation_intent(prompt, requirements_messages, requested_architecture=normalized_agent_type if normalized_agent_type in SUPPORTED_AGENT_TYPES else None)
     return {
+        "generation_intent": intent,
         "constraints": constraints,
         "requirements_feedback": RequirementsFeedback(
             fallback_used=False,
@@ -1528,6 +1535,7 @@ def _build_stub_result(
             prompt,
             architecture_type=architecture_type,
             generation_mode="stub",
+            generation_intent=intent,
         ),
         "notebook_plan": plan,
         "architecture_type": plan.architecture_type,
@@ -1777,6 +1785,11 @@ async def generate_artifacts(
             generation_mode=mode,
         ).model_dump()
     )
+    generation_context_pack = project_context_pack(generation_context_pack)
+    intent_projection = project_generation_intent(serialized.get("generation_intent"))
+    # The public result, like the manifest, contains only the safe projection.
+    serialized["generation_intent"] = intent_projection
+    serialized["generation_context_pack"] = generation_context_pack
     notebook_composition_feedback = (
         serialized.get("notebook_composition_feedback") or {}
     )
@@ -1823,6 +1836,7 @@ async def generate_artifacts(
         "cell_count_source": "no_notebook",
         "generated_cell_spec_count": len(serialized.get("generated_cells", []) or []),
         "plan_title": plan_title,
+        "generation_intent": intent_projection,
         "requirements_feedback": requirements_feedback,
         "architecture_feedback": architecture_feedback,
         "graph_design_feedback": graph_design_feedback,

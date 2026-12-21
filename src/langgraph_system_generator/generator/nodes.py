@@ -20,6 +20,10 @@ from langgraph_system_generator.generator.agents import (
 from langgraph_system_generator.generator.architecture_registry import (
     get_default_architecture_registry,
 )
+from langgraph_system_generator.generator.intent import (
+    normalize_generation_intent, project_context_pack, project_generation_intent,
+    with_requested_architecture,
+)
 from langgraph_system_generator.generator.notebook_composer_registry import (
     compose_operation_router,
 )
@@ -494,6 +498,7 @@ async def intake_node(state: GeneratorState) -> Dict[str, Any]:
         # The supported request already specifies the entire recipe. Preserve
         # it verbatim so graph qualification can verify the resolved contract.
         return {
+            "generation_intent": normalize_generation_intent(prompt, requirements_messages, requested_architecture=_requested_architecture_type(state)),
             "constraints": [Constraint(type="goal", value=prompt, priority=5)],
             "requirements_feedback": RequirementsFeedback(
                 available_constraint_types=build_constraint_type_registry(
@@ -511,9 +516,14 @@ async def intake_node(state: GeneratorState) -> Dict[str, Any]:
     else:
         analysis = await analyst.analyze(prompt)
 
+    intent = getattr(analysis, "generation_intent", None) or normalize_generation_intent(
+        prompt, requirements_messages, unavailable=True
+    )
+    intent = with_requested_architecture(intent, _requested_architecture_type(state))
     return {
         "constraints": analysis.constraints,
         "requirements_feedback": analysis.feedback,
+        "generation_intent": intent,
     }
 
 
@@ -662,6 +672,7 @@ def _build_generation_context_pack(state: GeneratorState) -> GenerationContextPa
         request_payload["generation_config"] = generation_config.model_dump()
 
     return GenerationContextPack(
+        generation_intent=state.get("generation_intent"),
         request=request_payload,
         architecture_registry={
             "supported_architecture_types": supported_architectures,
@@ -882,8 +893,11 @@ async def architecture_selection_node(state: GeneratorState) -> Dict[str, Any]:
         model_config=_resolve_model_config(state),
     )
 
+    selection_kwargs = {"mode": mode}
+    if state.get("generation_intent") is not None:
+        selection_kwargs["generation_intent"] = state["generation_intent"]
     architecture = await selector.select_architecture(
-        state["constraints"], state["docs_context"], mode=mode
+        state["constraints"], state["docs_context"], **selection_kwargs
     )
 
     selected_patterns = architecture.patterns.model_dump()
@@ -975,8 +989,11 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
         design_result = design_operation_router()
     else:
         designer = GraphDesigner(model_config=_resolve_model_config(state))
+        design_kwargs = {}
+        if state.get("generation_intent") is not None:
+            design_kwargs["generation_intent"] = state["generation_intent"]
         design_result = await designer.design_workflow(
-            architecture, state["constraints"]
+            architecture, state["constraints"], **design_kwargs
         )
     workflow_design = design_result.to_workflow_design_payload()
     if selected_patterns.get("primary") == "hybrid":
@@ -1019,7 +1036,10 @@ async def tooling_plan_node(state: GeneratorState) -> Dict[str, Any]:
     if is_operation_router(workflow_design):
         return {"tools_plan": [], "tool_planning_feedback": ToolPlanningFeedback()}
     engineer = ToolchainEngineer(model_config=_resolve_model_config(state))
-    planning = await engineer.plan_tools(workflow_design, state["constraints"])
+    planning_kwargs = {}
+    if state.get("generation_intent") is not None:
+        planning_kwargs["generation_intent"] = state["generation_intent"]
+    planning = await engineer.plan_tools(workflow_design, state["constraints"], **planning_kwargs)
 
     return {
         "tools_plan": planning.to_tools_plan_payload(),
@@ -1056,12 +1076,16 @@ async def notebook_assembly_node(state: GeneratorState) -> Dict[str, Any]:
             ),
             "justification": state["architecture_justification"],
         }
+        composition_kwargs = {}
+        if state.get("generation_intent") is not None:
+            composition_kwargs["generation_intent"] = state["generation_intent"]
         composition = await composer.compose_notebook(
             notebook_plan,
             workflow_design,
             state.get("tools_plan", []),
             architecture,
             tool_planning_feedback=state.get("tool_planning_feedback"),
+            **composition_kwargs,
         )
 
     return {
@@ -1420,6 +1444,7 @@ async def package_outputs_node(state: GeneratorState) -> Dict[str, Any]:
             state.get("selected_patterns", {}) or {},
         ),
         "constraints_count": str(len(state.get("constraints", []))),
+        "generation_intent": project_generation_intent(state.get("generation_intent")),
         "requirements_feedback": (
             requirements_feedback.model_dump()
             if hasattr(requirements_feedback, "model_dump")
@@ -1456,13 +1481,8 @@ async def package_outputs_node(state: GeneratorState) -> Dict[str, Any]:
             graph_exports,
             qa_reports,
         ),
-        "generation_context_pack": (
-            generation_context_pack.model_dump()
-            if hasattr(generation_context_pack, "model_dump")
-            else (
-                generation_context_pack
-                or _build_generation_context_pack(state).model_dump()
-            )
+        "generation_context_pack": project_context_pack(
+            generation_context_pack or _build_generation_context_pack(state)
         ),
         "notebook_composition_feedback": (
             notebook_composition_feedback.model_dump()

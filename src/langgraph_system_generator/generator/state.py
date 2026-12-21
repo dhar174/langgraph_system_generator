@@ -8,6 +8,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, TypedDict
 
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.outcome_models import (
     SupportedGenerationOutcome,
 )
@@ -172,6 +173,8 @@ class RequirementsFeedback(BaseModel):
 
 class RequirementsAnalysis(BaseModel):
     """Structured single-turn requirements analysis output."""
+
+    generation_intent: GenerationIntent | None = None
 
     constraints: List[Constraint] = Field(
         default_factory=list,
@@ -651,6 +654,8 @@ class DocSnippet(BaseModel):
 class GenerationContextPack(BaseModel):
     """Compact generation facts shared across downstream runtime stages."""
 
+    generation_intent: GenerationIntent | None = None
+
     source_precedence: List[str] = Field(
         default_factory=lambda: [
             "langchain-docs-local",
@@ -884,6 +889,7 @@ class GeneratorState(TypedDict):
     # Extracted requirements
     constraints: Annotated[List[Constraint], bounded_constraints_reducer]
     requirements_feedback: RequirementsFeedback
+    generation_intent: NotRequired[GenerationIntent | None]
     architecture_feedback: ArchitectureFeedback
     graph_design_feedback: GraphDesignFeedback
     graph_exports: GraphExportBundle

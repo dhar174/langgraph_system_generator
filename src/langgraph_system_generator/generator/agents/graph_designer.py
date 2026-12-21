@@ -11,6 +11,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.graph_design_registry import (
     GraphDesignRegistration,
     GraphDesignRegistry,
@@ -68,7 +69,8 @@ class GraphDesigner:
             self.registry = registry
 
     async def design_workflow(
-        self, architecture: Dict[str, Any], constraints: List[Constraint]
+        self, architecture: Dict[str, Any], constraints: List[Constraint], *,
+        generation_intent: GenerationIntent | None = None,
     ) -> GraphDesignResult:
         """Create a complete, validated graph specification."""
 
@@ -162,6 +164,7 @@ class GraphDesigner:
                 f"Selected Patterns: primary={selected_patterns.get('primary', architecture_type)}, "
                 f"secondary={secondary_patterns}\n\n"
                 f"Requirements:\n{constraints_text}\n\n"
+                f"Intake intent (advisory): {generation_intent.model_dump_json() if generation_intent else 'not available'}\n\n"
                 "Design the workflow graph."
             )
         )
