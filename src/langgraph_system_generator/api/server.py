@@ -736,7 +736,10 @@ def _validate_advanced_options(
                 provider_id=binding.provider_id,
             )
         validate_generation_options(
-            normalized_model or settings.default_model, provider_id=binding.provider_id,
+            normalized_model or resolve_live_model(
+                None, default_model=settings.default_model, provider_id=binding.provider_id
+            ),
+            provider_id=binding.provider_id,
             reasoning_effort=request.reasoning_effort, max_tokens=request.max_tokens, limit_legacy=True,
         )
         if request.mode == "live":

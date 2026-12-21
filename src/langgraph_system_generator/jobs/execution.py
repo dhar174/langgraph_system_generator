@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import ArtifactRef, DurableJob, JobError, LogLevel
+from .models import ArtifactRef, DurableJob, JobError, LogLevel, durable_job_payload
 
 
 @dataclass(frozen=True)
@@ -101,7 +101,7 @@ class SubprocessAttempt:
                 (
                     json.dumps(
                         {
-                            "job": job.model_dump(mode="json") if job else None,
+                            "job": durable_job_payload(job) if job else None,
                             "directory": str(directory),
                         }
                     )

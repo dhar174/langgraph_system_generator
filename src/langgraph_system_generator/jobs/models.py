@@ -1,7 +1,7 @@
 """Version-one persistence and B2/B3 integration records; no transport objects."""
 
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from langgraph_system_generator.utils.model_compatibility import MAX_REQUEST_OUTPUT_TOKENS
@@ -53,6 +53,14 @@ class RequirementsTurn(Record):
 
 
 GenerationRequestEnvelope.model_rebuild()
+
+
+def generation_request_payload(request: GenerationRequestEnvelope) -> dict[str, Any]:
+    """Keep omitted effort absent for existing strict version-one readers."""
+    payload = request.model_dump(mode="json")
+    if request.reasoning_effort is None:
+        payload.pop("reasoning_effort")
+    return payload
 
 
 class JobState(str, Enum):
@@ -137,6 +145,13 @@ class DurableJob(Record):
     next_action_at: float | None
     # Scheduler inventory survives event pruning; parent TTL must stay disabled.
     cleanup_at: float | None = None
+
+
+def durable_job_payload(job: DurableJob) -> dict[str, Any]:
+    """Serialize a job without adding optional request fields to legacy jobs."""
+    payload = job.model_dump(mode="json")
+    payload["request"] = generation_request_payload(job.request)
+    return payload
 
 
 class Acceptance(Record):

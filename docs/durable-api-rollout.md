@@ -226,6 +226,11 @@ Before any owner-approved plan/apply:
    explicitly migrated with reviewed run-index and cleanup-inventory backfills.
    Disable any experimental parent TTL before such a migration. No public durable
    admission existed in accepted B1/B2; this PR does not silently rewrite records.
+   Before admitting a request with explicit `reasoning_effort` (including
+   `none`) or `max_tokens` above 32768, upgrade every API, worker, maintenance,
+   and other durable reader to a version that understands those fields and
+   limits. Requests with omitted effort and legacy-sized limits retain their
+   old nested request shape, and new readers accept existing documents.
 4. Review the locked Terraform provider, index exemptions, child TTL and parent
    TTL disablement. The legacy JSON index proposal is aligned; do not apply both
    Terraform and a different index/queue source of truth. Preserve the B1 dispatch
@@ -392,6 +397,14 @@ namespace/HMAC, and compatible B3 readback, worker and maintenance revisions.
 Health advertises paused generation while old job references still work. Leave
 queue/reconciliation enabled until all accepted jobs reach terminal status;
 continue retention cleanup until the seven-day readback obligations expire.
+
+For rollback to a reader predating reasoning controls or the higher output cap,
+first stop enhanced admission and drain all jobs with explicit reasoning effort
+or `max_tokens` above 32768. Keep compatible readers and maintenance running
+for their terminal records and retained results until the readback period and
+required cleanup finish; those records cannot be read by the older schema even
+after the jobs complete. Verify the enhanced-record inventory and cleanup before
+the separately approved rollback.
 
 Do not point durable traffic at the Phase A image, reinterpret durable IDs as
 local jobs, delete the database/bucket, rotate the HMAC during idempotency retention,

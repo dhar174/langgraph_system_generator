@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+import json
 from typing import Any
 
 import httpx
@@ -12,6 +13,7 @@ from httpx import AsyncClient, Client
 from langchain_openai import ChatOpenAI
 from openai import DEFAULT_TIMEOUT
 
+from langgraph_system_generator.generator.utils import OutputLimitError
 from langgraph_system_generator.utils.config import ModelConfig, settings
 from langgraph_system_generator.utils.credential_redaction import (
     install_llm_log_redaction,
@@ -102,7 +104,7 @@ def build_chat_llm(
     async def check_async_request(request: httpx.Request) -> None:
         check_request(request)
 
-    def check_response(response: httpx.Response) -> None:
+    def check_response_status(response: httpx.Response) -> None:
         if response.status_code >= 300:
             # Provider bodies and headers can echo secrets. Classify before SDK
             # diagnostics, preserving status without including remote content.
@@ -114,8 +116,51 @@ def build_chat_llm(
                 details={"provider_status": response.status_code},
             )
 
+    def is_responses_json(response: httpx.Response) -> bool:
+        content_type = response.headers.get("content-type", "").lower()
+        if not (
+            200 <= response.status_code < 300
+            and str(response.request.url) == binding.base_url + "/responses"
+            and content_type.startswith("application/json")
+        ):
+            return False
+        try:
+            request_payload = json.loads(response.request.content)
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return (
+            isinstance(request_payload, dict)
+            and request_payload.get("stream") is not True
+        )
+
+    def check_incomplete_response(response: httpx.Response) -> None:
+        try:
+            payload = response.json()
+        except ValueError:
+            return  # SDK owns other response parsing and error classification.
+        if not isinstance(payload, dict):
+            return
+        details = payload.get("incomplete_details")
+        if (
+            payload.get("status") == "incomplete"
+            and isinstance(details, dict)
+            and details.get("reason") in {"max_output_tokens", "max_tokens"}
+        ):
+            raise OutputLimitError(
+                "Model response was incomplete due to the output token limit."
+            )
+
+    def check_response(response: httpx.Response) -> None:
+        check_response_status(response)
+        if is_responses_json(response):
+            response.read()
+            check_incomplete_response(response)
+
     async def check_async_response(response: httpx.Response) -> None:
-        check_response(response)
+        check_response_status(response)
+        if is_responses_json(response):
+            await response.aread()
+            check_incomplete_response(response)
 
     sync = Client(
         follow_redirects=False,

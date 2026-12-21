@@ -20,6 +20,7 @@ from langgraph_system_generator.generator.state import (
     RequirementsFeedback,
 )
 from langgraph_system_generator.generator.utils import (
+    OutputLimitError,
     extract_json_from_llm_response,
     get_message_text,
 )
@@ -350,14 +351,16 @@ class RequirementsAnalyst:
 
         analysis_prompt = self._build_analysis_prompt()
         user_message = HumanMessage(content=prompt)
-        response = await self.llm.ainvoke([analysis_prompt, user_message])
 
         fallback_used = False
         fallback_reason: str | None = None
         clarification_questions: List[str] = []
         constraints_data: Any = None
+        response_received = False
 
         try:
+            response = await self.llm.ainvoke([analysis_prompt, user_message])
+            response_received = True
             constraints_data = extract_json_from_llm_response(
                 get_message_text(response)
             )
@@ -370,6 +373,8 @@ class RequirementsAnalyst:
                     "No constraints were extracted from the model response."
                 )
         except (ValueError, KeyError, TypeError) as exc:
+            if not response_received and not isinstance(exc, OutputLimitError):
+                raise
             fallback_used = True
             fallback_reason = (
                 f"Requirements extraction fallback used: {safe_exception_summary(exc)}"
@@ -438,16 +443,18 @@ class RequirementsAnalyst:
                 f"{summary_note}"
             )
         )
-        response = await self.llm.ainvoke(
-            [self._build_analysis_prompt(dialog_mode=True), user_message]
-        )
 
         fallback_used = False
         fallback_reason: str | None = None
         clarification_questions: List[str] = []
         constraints_data: Any = None
+        response_received = False
 
         try:
+            response = await self.llm.ainvoke(
+                [self._build_analysis_prompt(dialog_mode=True), user_message]
+            )
+            response_received = True
             constraints_data = extract_json_from_llm_response(
                 get_message_text(response)
             )
@@ -460,6 +467,8 @@ class RequirementsAnalyst:
                     "No constraints were extracted from the model response."
                 )
         except (ValueError, KeyError, TypeError) as exc:
+            if not response_received and not isinstance(exc, OutputLimitError):
+                raise
             fallback_used = True
             fallback_reason = (
                 f"Requirements dialog fallback used: {safe_exception_summary(exc)}"

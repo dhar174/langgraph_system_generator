@@ -30,6 +30,7 @@ from langgraph_system_generator.generator.tool_registry import (
     normalize_tool_token,
 )
 from langgraph_system_generator.generator.utils import (
+    OutputLimitError,
     extract_json_from_llm_response,
     get_message_text,
 )
@@ -675,11 +676,14 @@ Intake intent (advisory):
 Identify needed tools."""
         )
 
-        response = await self.llm.ainvoke([tools_prompt, user_message])
-
+        response_received = False
         try:
+            response = await self.llm.ainvoke([tools_prompt, user_message])
+            response_received = True
             payload = extract_json_from_llm_response(get_message_text(response))
         except (ValueError, KeyError, TypeError) as exc:
+            if not response_received and not isinstance(exc, OutputLimitError):
+                raise
             feedback.fallback_used = True
             feedback.fallback_reason = f"Tool planning fell back to heuristic inference after payload parsing failed: {safe_exception_summary(exc)}"
             self._append_unique(feedback.warnings, feedback.fallback_reason)

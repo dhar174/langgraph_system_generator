@@ -245,6 +245,16 @@ async def test_unavailable_never_retries(monkeypatch, error, reason):
     assert invoke.await_count == 1
 
 
+async def test_preparse_output_limit_remains_incomplete_without_retry(monkeypatch):
+    from langgraph_system_generator.generator.utils import OutputLimitError
+
+    _, invoke = install_fake(monkeypatch, error=OutputLimitError("private fixture"))
+    result = await agent.RequirementsDomainReviewer(ModelConfig()).review(context())
+    assert (result.status, result.reason_code) == ("incomplete", "output_limit")
+    assert invoke.await_count == 1
+    assert "private fixture" not in result.model_dump_json()
+
+
 async def test_input_limit_before_construction(monkeypatch):
     calls, invoke = install_fake(monkeypatch)
     result = await agent.RequirementsDomainReviewer(ModelConfig()).review(

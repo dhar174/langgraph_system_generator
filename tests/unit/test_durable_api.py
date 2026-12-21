@@ -55,6 +55,14 @@ def test_durable_envelope_validates_and_preserves_reasoning():
         envelope(legacy, legacy.prompt)
 
 
+def test_durable_stub_uses_effective_default_but_keeps_explicit_retired(monkeypatch):
+    monkeypatch.setattr(server.settings, "default_model", "gpt-5-mini")
+    request = server.GenerationRequest(prompt="Model probe", reasoning_effort="high", max_tokens=128000)
+    assert envelope(request, request.prompt).model == "gpt-6-luna"
+    explicit = server.GenerationRequest(prompt="Model probe", model="gpt-5-mini")
+    assert envelope(explicit, explicit.prompt).model == "gpt-5-mini"
+
+
 @pytest.fixture
 def harness(store, identity, monkeypatch, tmp_path):
     backend, clock = store

@@ -6,17 +6,22 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from typing import Literal
 
 import pytest
+from pydantic import Field, ValidationError
 
 from langgraph_system_generator.jobs.firestore_store import FirestoreJobStore
 from langgraph_system_generator.jobs.memory_store import InMemoryJobStore
 from langgraph_system_generator.jobs.models import (
     ArtifactRef,
+    DurableJob,
     GenerationRequestEnvelope,
     JobError,
     JobState,
     Principal,
+    Record,
+    RequirementsTurn,
 )
 from langgraph_system_generator.jobs.registry import select_job_store
 from tests.unit.test_firestore_job_store import firestore_transport  # noqa: F401
@@ -24,6 +29,21 @@ from tests.unit.test_firestore_job_store import firestore_transport  # noqa: F40
 OWNER = Principal(issuer="test", subject="alice", email="alice@example.test")
 OTHER = Principal(issuer="test", subject="bob", email="alice@example.test")
 REQUEST = GenerationRequestEnvelope(prompt="private prompt")
+
+
+class LegacyGenerationRequestEnvelope(Record):
+    """Frozen request model from the previous strict v1 reader."""
+
+    prompt: str = Field(min_length=1, max_length=16000, repr=False)
+    mode: Literal["stub", "live"] = "stub"
+    architecture: Literal["router", "subagents", "hybrid", "autoagent", "deepagents"] | None = "router"
+    model: str = Field(default="gpt-4o-mini", pattern=r"^[A-Za-z0-9_.:/-]{1,128}$")
+    provider_ref: str = Field(default="openai-v1", pattern=r"^[a-z0-9_-]{1,80}$")
+    generator_version: str = Field(default="1.0.0", pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+    formats: tuple[Literal["ipynb", "html", "markdown", "pdf", "docx", "zip"], ...] | None = Field(default=None, max_length=6)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=1, le=32768)
+    messages: tuple[RequirementsTurn, ...] = Field(default=(), max_length=50)
 
 
 class Clock:
@@ -106,6 +126,47 @@ def test_omitted_reasoning_preserves_legacy_request_fingerprint(store):
     changed = REQUEST.model_copy(update={"reasoning_effort": "high"})
     with pytest.raises(JobError, match="idempotency_conflict"):
         backend.accept(OWNER, "legacy-fingerprint", changed)
+
+
+def test_old_request_shape_survives_writes_and_both_cleanup_paths(store):
+    backend, clock = store
+    job = backend.accept(OWNER, "old-shape", REQUEST).job
+
+    def assert_old_and_new_readers():
+        document = backend.db.run(lambda tx: tx.get(f"jobs/{job.job_id}"))
+        assert document is not None
+        request = document["request"]
+        assert "reasoning_effort" not in request
+        assert LegacyGenerationRequestEnvelope.model_validate(request).model_dump(mode="json") == request
+        assert DurableJob.model_validate(document).request.reasoning_effort is None
+
+    assert_old_and_new_readers()
+    job = backend.claim(job.job_id, job.version, job.fencing_token, "worker-a", job.dispatch.intent_id)
+    assert_old_and_new_readers()
+    job = backend.finalize(job.job_id, job.version, job.fencing_token, "worker-a", JobState.FAILED)
+    assert_old_and_new_readers()
+    clock.now = job.event_expires_at
+    assert backend.cleanup_metadata(job.job_id, limit=1) is False
+    assert_old_and_new_readers()
+    assert backend.cleanup_metadata(job.job_id, limit=100) is True
+    assert_old_and_new_readers()
+
+
+@pytest.mark.parametrize(("effort", "tokens"), [("none", 100), (None, 128000), ("high", 128000)])
+def test_enhanced_request_roundtrips_but_old_reader_rejects(store, effort, tokens):
+    backend, _ = store
+    request = GenerationRequestEnvelope(prompt="enhanced", model="gpt-6-luna", reasoning_effort=effort, max_tokens=tokens)
+    job = backend.accept(OWNER, "enhanced", request).job
+    job = backend.claim(job.job_id, job.version, job.fencing_token, "worker-a", job.dispatch.intent_id)
+    document = backend.db.run(lambda tx: tx.get(f"jobs/{job.job_id}"))
+    assert document is not None
+    assert DurableJob.model_validate(document).request == request
+    if effort is None:
+        assert "reasoning_effort" not in document["request"]
+    else:
+        assert document["request"]["reasoning_effort"] == effort
+    with pytest.raises(ValidationError):
+        LegacyGenerationRequestEnvelope.model_validate(document["request"])
 
 
 @pytest.mark.asyncio

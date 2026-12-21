@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+from openai import LengthFinishReasonError
 from pydantic import ValidationError
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
@@ -181,14 +182,17 @@ Recommend the best architecture."""
                     safe_exception_summary(exc),
                 )
 
-        response = await self.llm.ainvoke(messages)
-
+        response_received = False
         try:
+            response = await self.llm.ainvoke(messages)
+            response_received = True
             result = extract_json_from_llm_response(get_message_text(response))
             return self._normalize_selection_result(
                 result, docs_considered=docs_considered
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:
+            if not response_received and not isinstance(exc, OutputLimitError):
+                raise
             reason = (
                 f"Architecture selection fallback used: {safe_exception_summary(exc)}"
             )
@@ -251,6 +255,10 @@ Recommend the best architecture."""
                     payload,
                     docs_considered=docs_considered,
                 )
+            except LengthFinishReasonError:
+                raise OutputLimitError(
+                    "Model response was incomplete due to the output token limit."
+                ) from None
             except OutputLimitError:
                 raise
             except (ValueError, KeyError, TypeError, ValidationError) as exc:

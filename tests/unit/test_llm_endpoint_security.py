@@ -221,7 +221,7 @@ def test_local_custom_model_keeps_preexisting_large_token_limit(monkeypatch, out
 
 
 def test_sdk_incomplete_responses_metadata_blocks_partial_text(outbound):
-    from langgraph_system_generator.generator.utils import OutputLimitError, get_message_text
+    from langgraph_system_generator.generator.utils import OutputLimitError
 
     outbound[1]["body"] = {
         "id": "resp_fake", "object": "response", "created_at": 0,
@@ -230,9 +230,88 @@ def test_sdk_incomplete_responses_metadata_blocks_partial_text(outbound):
         "output": [{"id": "msg_fake", "type": "message", "role": "assistant", "status": "incomplete",
                     "content": [{"type": "output_text", "text": '{"plausible": true}', "annotations": []}]}],
     }
-    response = build_chat_llm(model_config=ModelConfig(model="gpt-6-luna", max_tokens=1)).invoke("offline")
     with pytest.raises(OutputLimitError):
-        get_message_text(response)
+        build_chat_llm(model_config=ModelConfig(model="gpt-6-luna", max_tokens=1)).invoke("offline")
+    assert len(outbound[0]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_successful_responses_body_remains_available_to_sdk(outbound, asynchronous):
+    from langgraph_system_generator.generator.utils import get_message_text
+
+    outbound[1]["body"] = {
+        "id": "resp_fake", "object": "response", "created_at": 0,
+        "model": "gpt-6-luna", "status": "completed", "incomplete_details": None,
+        "output": [{"id": "msg_fake", "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "complete", "annotations": []}]}],
+    }
+    model = build_chat_llm(model_config=ModelConfig(model="gpt-6-luna"))
+    response = await model.ainvoke("offline") if asynchronous else model.invoke("offline")
+    assert get_message_text(response) == "complete"
+    assert len(outbound[0]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["text/event-stream", "application/json"])
+async def test_responses_streams_are_not_buffered_by_response_hooks(monkeypatch, content_type):
+    hooks = {}
+
+    class SyncStream(httpx.SyncByteStream):
+        def __iter__(self):
+            raise AssertionError("stream must not be read by the hook")
+            yield b""  # pragma: no cover
+
+    class AsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            raise AssertionError("stream must not be read by the hook")
+            yield b""  # pragma: no cover
+
+    def fake_client(kind):
+        def create(**kwargs):
+            hooks[kind] = kwargs["event_hooks"]["response"][0]
+            return object()
+        return create
+
+    monkeypatch.setattr(_llm, "Client", fake_client("sync"))
+    monkeypatch.setattr(_llm, "AsyncClient", fake_client("async"))
+    build_chat_llm(model_config=ModelConfig(model="gpt-6-luna"), chat_openai_class=lambda **kwargs: object())
+    request = httpx.Request("POST", OPENAI_BASE + "/responses", json={"stream": True})
+    sync_response = httpx.Response(200, headers={"content-type": content_type}, request=request, stream=SyncStream())
+    async_response = httpx.Response(200, headers={"content-type": content_type}, request=request, stream=AsyncStream())
+    hooks["sync"](sync_response)
+    await hooks["async"](async_response)
+    assert not sync_response.is_stream_consumed and not async_response.is_stream_consumed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses_api", [True, False])
+async def test_selector_rejects_partial_structured_sdk_response_without_retry(outbound, responses_api, caplog):
+    from langgraph_system_generator.generator.agents.architecture_selector import ArchitectureSelector
+    from langgraph_system_generator.generator.state import Constraint
+
+    secret_partial = '{"private":"NEVER_LOG_THIS'
+    if responses_api:
+        outbound[1]["body"] = {
+            "id": "resp_fake", "object": "response", "created_at": 0,
+            "model": "gpt-6-luna", "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"id": "msg_fake", "type": "message", "role": "assistant", "status": "incomplete",
+                        "content": [{"type": "output_text", "text": secret_partial, "annotations": []}]}],
+        }
+    else:
+        outbound[1]["body"] = {
+            "id": "chat_fake", "object": "chat.completion", "created": 0, "model": "gpt-4.1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": secret_partial}, "finish_reason": "length"}],
+        }
+    model = "gpt-6-luna" if responses_api else "gpt-4.1"
+    selector = ArchitectureSelector(model_config=ModelConfig(model=model, max_tokens=100))
+    result = await selector.select_architecture([Constraint(type="goal", value="route", priority=5)], [])
+    assert result.feedback.fallback_used
+    assert "output token limit" in result.feedback.fallback_reason
+    assert "NEVER_LOG_THIS" not in result.feedback.fallback_reason + caplog.text
+    assert len(outbound[0]) == 1
+    assert str(outbound[0][0].url).endswith("/responses" if responses_api else "/chat/completions")
 
 
 @pytest.mark.asyncio
@@ -891,6 +970,56 @@ async def test_stub_has_no_credentials_network_or_live_clients(monkeypatch, tmp_
 
     cells = [Path(item["manifest"]["cells_path"]).read_bytes() for item in artifacts]
     assert cells[0] == cells[1]
+
+
+@pytest.mark.parametrize("explicit_retired", [False, True])
+def test_cli_stub_accepts_effective_default_or_explicit_retired_without_credentials(
+    monkeypatch, tmp_path, explicit_retired
+):
+    from langgraph_system_generator.utils.llm_endpoint_security import EndpointBinding
+
+    monkeypatch.setattr(settings, "default_model", "gpt-5-mini")
+    monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("stub attempted a live operation")
+
+    monkeypatch.setattr(EndpointBinding, "credential", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(cli, "_load_generator_graph", forbidden)
+    args = ["generate", "Model probe", "--mode", "stub", "--output", str(tmp_path / "cli"), "--formats", "ipynb"]
+    args += ["--model", "gpt-5-mini"] if explicit_retired else ["--reasoning-effort", "high", "--max-tokens", "128000"]
+    assert cli.main(args) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_retired", [False, True])
+async def test_api_stub_accepts_effective_default_or_explicit_retired_without_credentials(
+    monkeypatch, tmp_path, explicit_retired
+):
+    from langgraph_system_generator.utils.llm_endpoint_security import EndpointBinding
+
+    monkeypatch.setattr(settings, "default_model", "gpt-5-mini")
+    monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "_BASE_OUTPUT", tmp_path)
+    monkeypatch.setattr(server, "_shutting_down", False)
+    monkeypatch.setattr(server, "_hosted_access_enabled", lambda: True)
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("stub attempted a live operation")
+
+    monkeypatch.setattr(EndpointBinding, "credential", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(cli, "_load_generator_graph", forbidden)
+    data = {"prompt": "Model probe", "mode": "stub", "output_dir": str(tmp_path), "formats": ["ipynb"]}
+    data.update({"model": "gpt-5-mini"} if explicit_retired else {"reasoning_effort": "high", "max_tokens": 128000})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+        capabilities = await client.get("/model-capabilities")
+        response = await client.post("/generate", json=data)
+    assert capabilities.json()["default_model"] == "gpt-6-luna"
+    assert response.status_code == 200, response.text
 
 
 def test_nested_error_payloads_never_reflect_credentials():

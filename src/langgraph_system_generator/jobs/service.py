@@ -32,6 +32,8 @@ from .models import (
     Principal,
     Reconciliation,
     ServiceIdentity,
+    durable_job_payload,
+    generation_request_payload,
 )
 from .protocols import InternalCallerVerifier, JobStore
 
@@ -241,7 +243,7 @@ class TransactionalJobStore:
             job = job.model_copy(
                 update={"event_cursor": cursor, "first_event_id": first}
             )
-        tx.set(self._path(job.job_id), job.model_dump(mode="json"))
+        tx.set(self._path(job.job_id), durable_job_payload(job))
         dispatch_data = job.dispatch.model_dump(mode="json")
         # Deadline eligibility must be filtered before the bounded query result.
         dispatch_data["due_at"] = (
@@ -259,11 +261,8 @@ class TransactionalJobStore:
             raise JobError("identity_required", 401)
         if not key or len(key.encode("utf-8")) > 256:
             raise JobError("idempotency_key_invalid", 400)
-        payload = request.model_dump(mode="json")
         # Preserve fingerprints created before the optional field was added.
-        if request.reasoning_effort is None:
-            payload.pop("reasoning_effort")
-        canonical = _json(payload)
+        canonical = _json(generation_request_payload(request))
         if len(canonical) > 65536:
             raise JobError("job_request_too_large", 413)
         fingerprint = hashlib.sha256(canonical).hexdigest()
@@ -706,9 +705,7 @@ class TransactionalJobStore:
             if end <= job.event_cursor:
                 tx.set(
                     self._path(job_id),
-                    job.model_copy(update={"first_event_id": end}).model_dump(
-                        mode="json"
-                    ),
+                    durable_job_payload(job.model_copy(update={"first_event_id": end})),
                 )
                 return False
             if now >= job.expires_at:
@@ -718,9 +715,11 @@ class TransactionalJobStore:
             else:
                 tx.set(
                     self._path(job_id),
-                    job.model_copy(
-                        update={"first_event_id": end, "cleanup_at": job.expires_at}
-                    ).model_dump(mode="json"),
+                    durable_job_payload(
+                        job.model_copy(
+                            update={"first_event_id": end, "cleanup_at": job.expires_at}
+                        )
+                    ),
                 )
             return True
 

@@ -1609,7 +1609,10 @@ async def generate_artifacts(
             model, default_model=settings.default_model, provider_id=binding.provider_id
         )
     validate_generation_options(
-        resolved_model or settings.default_model, provider_id=binding.provider_id,
+        resolved_model or resolve_live_model(
+            None, default_model=settings.default_model, provider_id=binding.provider_id
+        ),
+        provider_id=binding.provider_id,
         reasoning_effort=reasoning_effort, max_tokens=max_tokens,
     )
     if mode == "live":
