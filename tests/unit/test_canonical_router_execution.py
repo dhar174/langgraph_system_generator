@@ -1,0 +1,430 @@
+"""Executable regressions for canonical router decision and terminal semantics."""
+
+from types import SimpleNamespace
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+from nbformat.v4 import new_code_cell, new_notebook
+
+from langgraph_system_generator.generator.agents import (
+    notebook_composer as composer_module,
+)
+from langgraph_system_generator.generator.agents.notebook_composer import (
+    NotebookComposer,
+)
+from langgraph_system_generator.generator.graph_design_registry import (
+    build_graph_exports,
+    get_graph_design_registry,
+    validate_graph_design,
+)
+from langgraph_system_generator.generator.state import GraphDesignResult, NotebookPlan
+from langgraph_system_generator.qa.validators import (
+    CanonicalGraphContractRule,
+    NotebookValidationContext,
+)
+from langgraph_system_generator.utils.config import ModelConfig
+
+
+def _schema(*, mechanism="conditional_edge", fallback=True, end=False):
+    branches = {"billing": "billing_specialist", "technical": "technical_specialist"}
+    if fallback:
+        branches["other"] = "unsupported_fallback"
+    if end:
+        branches["stop"] = "END"
+    nodes = [
+        {
+            "name": "request_router",
+            "role": "router",
+            "purpose": "Choose a support route",
+        },
+        {
+            "name": "billing_specialist",
+            "role": "direct_specialist",
+            "purpose": "Help with bills",
+        },
+        {
+            "name": "technical_specialist",
+            "role": "direct_specialist",
+            "purpose": "Help with technical issues",
+        },
+        {
+            "name": "unsupported_fallback",
+            "role": "fallback",
+            "purpose": "Handle other requests",
+        },
+        {"name": "terminal", "role": "terminal", "purpose": "Terminate"},
+    ]
+    if not fallback:
+        nodes = [node for node in nodes if node["name"] != "unsupported_fallback"]
+    edges = [
+        {"from": name, "to": "terminal"} for name in branches.values() if name != "END"
+    ]
+    return {
+        "architecture_type": "router",
+        "composition_strategy": "router_direct",
+        "nodes": nodes,
+        "state_schema": {"messages": "Messages", "next_agent": "Old destination"},
+        "edges": edges,
+        "conditional_edges": [
+            {
+                "from": "request_router",
+                "branches": branches,
+                "routing_mechanism": mechanism,
+            }
+        ],
+        "command_routes": (
+            [
+                {
+                    "source": "request_router",
+                    "destinations": list(branches.values()),
+                    "update_fields": ["route"],
+                }
+            ]
+            if mechanism == "command"
+            else []
+        ),
+        "entry_point": "request_router",
+        "terminal_nodes": ["terminal"],
+        "compiled_graph_variable": "graph",
+        "checkpointing": False,
+    }
+
+
+def _build(schema, decision="billing", raises=False, cells=None):
+    calls = []
+
+    class FakeModel:
+        def with_structured_output(self, schema):
+            return self
+
+        def invoke(self, messages):
+            system = messages[0].content
+            if "routing classifier" in system.lower():
+                calls.append("classify")
+                if raises:
+                    raise ValueError("synthetic provider failure")
+                selected = decision(messages) if callable(decision) else decision
+                return SimpleNamespace(route=selected, reasoning="fixture")
+            name = system.split("You are the ", 1)[1].split(" specialist", 1)[0]
+            calls.append(name)
+            return AIMessage(content=f"result:{name}")
+
+    if cells is None:
+        composer = NotebookComposer.__new__(NotebookComposer)
+        composer.model_config = ModelConfig()
+        design = {
+            "architecture_type": "router",
+            "nodes": schema["nodes"],
+            "state_schema": schema["state_schema"],
+            "graph_exports": {"schema": schema},
+        }
+        cells = [
+            *composer._create_state_cells(design),
+            *composer._create_pattern_node_cells(schema["nodes"], "router", design),
+            *composer._create_graph_cells(design, 3),
+        ]
+    namespace = {"make_llm": lambda **kwargs: FakeModel()}
+    for cell in cells:
+        if cell.cell_type == "code" and cell.section in {"state", "nodes", "graph"}:
+            exec(compile(cell.content, "<generated router>", "exec"), namespace)
+    return namespace["graph"], calls, cells
+
+
+@pytest.mark.parametrize("mechanism", ["conditional_edge", "command"])
+@pytest.mark.parametrize(
+    "decision,target",
+    [
+        ("billing", "billing_specialist"),
+        ("technical", "technical_specialist"),
+        ("other", "unsupported_fallback"),
+        ("unexpected", "unsupported_fallback"),
+    ],
+)
+def test_canonical_router_executes_exact_route_and_preserves_result(
+    mechanism, decision, target
+):
+    graph, calls, cells = _build(_schema(mechanism=mechanism), decision)
+    initial = {
+        "messages": [HumanMessage(content="help")],
+        "route": "technical",
+        "next_agent": "technical",
+    }
+    updates = list(graph.stream(initial, stream_mode="updates"))
+    assert [node for step in updates for node in step] == [
+        "request_router",
+        target,
+        "terminal",
+    ]
+    assert calls == ["classify", target]
+    assert updates[-2][target]["final_output"] == f"result:{target}"
+    assert updates[-1]["terminal"] is None
+    assert updates[-2][target]["results"] == {target: f"result:{target}"}
+    assert updates[0]["request_router"]["next_agent"] == target
+    graph_code = next(
+        cell.content
+        for cell in cells
+        if cell.section == "graph" and cell.cell_type == "code"
+    )
+    assert ('add_conditional_edges("request_router"' in graph_code) == (
+        mechanism == "conditional_edge"
+    )
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_missing_or_failed_classification_uses_declared_fallback_not_stale_state(
+    raises,
+):
+    graph, calls, _ = _build(_schema(), raises=raises)
+    initial = {
+        "messages": [HumanMessage(content="help")] if raises else [],
+        "route": "billing",
+        "next_agent": "technical",
+    }
+    final = graph.invoke(initial)
+    assert final["route"] == "other"
+    assert final["final_output"] == "result:unsupported_fallback"
+    assert calls == (
+        ["classify", "unsupported_fallback"] if raises else ["unsupported_fallback"]
+    )
+
+
+def test_unknown_route_uses_declared_end_or_fails_without_safe_branch():
+    graph, calls, _ = _build(_schema(fallback=False, end=True), decision="wrong")
+    final = graph.invoke(
+        {
+            "messages": [HumanMessage(content="help")],
+            "route": "billing",
+            "results": {"old": "stale"},
+            "final_output": "stale answer",
+        }
+    )
+    assert final["route"] == "stop"
+    assert final["results"] == {}
+    assert final["final_output"] == ""
+    assert calls == ["classify"]
+
+
+def test_classifier_can_reject_out_of_scope_without_a_declared_fallback():
+    graph, calls, cells = _build(
+        _schema(fallback=False), decision="__no_matching_route__"
+    )
+    router_cell = next(
+        cell.content for cell in cells if "class RouteDecision" in cell.content
+    )
+    namespace = {"WorkflowState": dict}
+    exec(router_cell, namespace)
+    choices = namespace["RouteDecision"].model_json_schema()["properties"]["route"][
+        "enum"
+    ]
+    assert "__no_matching_route__" in choices
+    with pytest.raises(ValueError, match="route"):
+        graph.invoke(
+            {"messages": [HumanMessage(content="unrelated")], "route": "billing"}
+        )
+    assert calls == ["classify"]
+    graph, calls, _ = _build(_schema(fallback=False), decision="wrong")
+    with pytest.raises(ValueError, match="route"):
+        graph.invoke({"messages": [HumanMessage(content="help")], "route": "billing"})
+    assert calls == ["classify"]
+
+
+def test_graph_final_specialists_are_not_structural_nodes():
+    schema = _schema()
+    schema["nodes"] = [node for node in schema["nodes"] if node["name"] != "terminal"]
+    schema["edges"] = []
+    schema["terminal_nodes"] = [
+        "billing_specialist",
+        "technical_specialist",
+        "unsupported_fallback",
+    ]
+    graph, calls, _ = _build(schema, decision="technical")
+    final = graph.invoke({"messages": [HumanMessage(content="help")]})
+    assert final["final_output"] == "result:technical_specialist"
+    assert calls == ["classify", "technical_specialist"]
+
+
+@pytest.mark.parametrize("mechanism", ["conditional_edge", "command"])
+def test_checkpointed_followup_uses_fresh_request_and_clears_old_results(mechanism):
+    schema = _schema(mechanism=mechanism)
+    schema["checkpointing"] = True
+
+    def decision(messages):
+        return "technical" if "technical" in messages[-1].content else "billing"
+
+    graph, calls, _ = _build(schema, decision=decision)
+    config = {"configurable": {"thread_id": "same-thread"}}
+    first = graph.invoke({"messages": [HumanMessage(content="billing")]}, config)
+    second = graph.invoke(
+        {"messages": [HumanMessage(content="technical")], "next_agent": "billing"},
+        config,
+    )
+    assert first["final_output"] == "result:billing_specialist"
+    assert second["route"] == "technical"
+    assert second["final_output"] == "result:technical_specialist"
+    assert second["results"] == {"technical_specialist": "result:technical_specialist"}
+    assert calls == [
+        "classify",
+        "billing_specialist",
+        "classify",
+        "technical_specialist",
+    ]
+
+
+def test_checkpointed_missing_followup_does_not_reclassify_old_user_message():
+    schema = _schema(fallback=False, end=True)
+    schema["checkpointing"] = True
+    graph, calls, _ = _build(schema, decision="stop")
+    config = {"configurable": {"thread_id": "same-thread"}}
+    graph.invoke({"messages": [HumanMessage(content="stop")]}, config)
+    final = graph.invoke({"messages": []}, config)
+    assert final["route"] == "stop"
+    assert final["final_output"] == ""
+    assert calls == ["classify"]
+
+
+def test_declared_aggregator_still_runs_after_specialist():
+    schema = _schema()
+    schema["nodes"].append(
+        {"name": "aggregate", "role": "aggregator", "purpose": "Combine outputs"}
+    )
+    schema["edges"] = [
+        {"from": edge["from"], "to": "aggregate"} for edge in schema["edges"]
+    ]
+    schema["edges"].append({"from": "aggregate", "to": "terminal"})
+    graph, calls, _ = _build(schema)
+    initial = {"messages": [HumanMessage(content="help")], "results": {"old": "stale"}}
+    updates = list(graph.stream(initial, stream_mode="updates"))
+    assert [node for step in updates for node in step] == [
+        "request_router",
+        "billing_specialist",
+        "aggregate",
+        "terminal",
+    ]
+    assert updates[-2]["aggregate"]["final_output"] == "result:billing_specialist"
+    assert calls == ["classify", "billing_specialist"]
+
+
+@pytest.mark.asyncio
+async def test_full_notebook_composition_executes_canonical_router(monkeypatch):
+    monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
+    schema = _schema()
+    design = {
+        "architecture_type": "router",
+        "nodes": schema["nodes"],
+        "state_schema": schema["state_schema"],
+        "graph_exports": {"schema": schema, "mermaid": "flowchart TD"},
+    }
+    composer = NotebookComposer()
+    composition = await composer.compose_notebook(
+        notebook_plan=NotebookPlan(
+            title="Support routing",
+            sections=["Setup", "Workflow", "Execution"],
+            patterns_used=["router"],
+            architecture_type="router",
+        ),
+        workflow_design=design,
+        tools=[],
+        architecture={
+            "architecture_type": "router",
+            "justification": "Route support requests",
+        },
+    )
+    graph, calls, _ = _build(schema, decision="technical", cells=composition.cells)
+    final = graph.invoke({"messages": [HumanMessage(content="help")]})
+    assert final["final_output"] == "result:technical_specialist"
+    assert calls == ["classify", "technical_specialist"]
+    assert _contract_report(composition.cells).passed
+
+
+def _contract_report(cells, transform=lambda content: content):
+    notebook = new_notebook(
+        cells=[
+            new_code_cell(transform(cell.content), metadata=cell.metadata)
+            for cell in cells
+            if cell.cell_type == "code"
+        ]
+    )
+    context = NotebookValidationContext.from_notebook("<router>", notebook)
+    return CanonicalGraphContractRule().validate(context)
+
+
+@pytest.mark.parametrize("mechanism", ["conditional_edge", "command"])
+def test_qa_accepts_executable_router_mechanism(mechanism):
+    _, _, cells = _build(_schema(mechanism=mechanism))
+    report = _contract_report(cells)
+    assert report.passed, report.evidence
+
+
+def test_qa_detects_missing_decision_writer_and_stale_route_reader():
+    _, _, cells = _build(_schema())
+    missing_writer = _contract_report(
+        cells,
+        lambda code: code.replace(
+            '"route": selected_route', '"decision": selected_route'
+        ),
+    )
+    assert not missing_writer.passed
+    assert "missing_router_decision_writer" in {
+        issue["code"] for issue in missing_writer.evidence["issues"]
+    }
+    stale_reader = _contract_report(
+        cells,
+        lambda code: code.replace('state.get("route")', 'state.get("next_agent")'),
+    )
+    assert not stale_reader.passed
+    assert "invalid_router_decision_reader" in {
+        issue["code"] for issue in stale_reader.evidence["issues"]
+    }
+
+
+def test_qa_detects_arbitrary_first_branch_fallback():
+    _, _, cells = _build(_schema())
+    report = _contract_report(
+        cells, lambda code: code.replace('return "other"', 'return "billing"')
+    )
+    assert not report.passed
+    assert "invalid_router_fallback" in {
+        issue["code"] for issue in report.evidence["issues"]
+    }
+
+
+def test_qa_rejects_unreturned_command():
+    _, _, cells = _build(_schema(mechanism="command"))
+    report = _contract_report(
+        cells,
+        lambda code: code.replace(
+            "return Command(update=updates, goto=route_targets[selected_route])",
+            "Command(update=updates, goto=route_targets[selected_route])\n"
+            "    return updates",
+        ),
+    )
+    assert not report.passed
+    assert "router_mechanism_mismatch" in {
+        issue["code"] for issue in report.evidence["issues"]
+    }
+
+
+def test_command_routes_are_exported_once_and_conflicts_are_rejected():
+    schema = _schema(mechanism="command")
+    schema["conditional_edges"][0]["condition"] = "Select support route"
+    result = GraphDesignResult.model_validate(schema)
+    registration = get_graph_design_registry().get("router")
+    exports = build_graph_exports(result, registration)
+    assert (
+        exports.mermaid.count('request_router -. "billing" .-> billing_specialist') == 1
+    )
+    assert exports.mermaid.count("request_router -.") == 3
+    assert not validate_graph_design(result, registration)
+
+    schema["conditional_edges"][0]["routing_mechanism"] = "conditional_edge"
+    conflicting = GraphDesignResult.model_validate(schema)
+    assert "invalid_router_contract" in {
+        issue.code for issue in validate_graph_design(conflicting, registration)
+    }
+
+    schema["conditional_edges"][0]["routing_mechanism"] = "command"
+    schema["command_routes"][0]["update_fields"] = ["route", "unimplemented_field"]
+    unsupported = GraphDesignResult.model_validate(schema)
+    assert "invalid_router_contract" in {
+        issue.code for issue in validate_graph_design(unsupported, registration)
+    }

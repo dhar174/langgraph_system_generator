@@ -9,6 +9,7 @@ import importlib
 import re
 from typing import Any, Callable, Iterable, Mapping
 
+from langgraph_system_generator.generator.canonical_router import canonical_router
 from langgraph_system_generator.generator.state import (
     Constraint,
     GraphCommandRouteSpec,
@@ -959,6 +960,11 @@ def validate_graph_design(
     duplicate_counts = Counter(node_names)
     node_id_set = set(node_names)
 
+    try:
+        canonical_router(result.to_workflow_design_payload())
+    except ValueError as exc:
+        issues.append(_issue("invalid_router_contract", str(exc)))
+
     if not result.entry_point:
         issues.append(
             _issue(
@@ -1136,13 +1142,24 @@ def build_graph_exports(
         mermaid_lines.append(
             f"    {_mermaid_id(edge.source)} --> {_mermaid_id(edge.target)}"
         )
+    command_branch_sources = {
+        edge.source for edge in result.conditional_edges
+        if result.architecture_type == "router" and edge.routing_mechanism == "command"
+    }
     for conditional_edge in result.conditional_edges:
         for branch_label, target in conditional_edge.branches.items():
             target_id = "END" if target in END_TARGETS else _mermaid_id(target)
-            mermaid_lines.append(
-                f'    {_mermaid_id(conditional_edge.source)} -- "{_mermaid_label(branch_label)}" --> {target_id}'
-            )
+            if conditional_edge.source in command_branch_sources:
+                mermaid_lines.append(
+                    f'    {_mermaid_id(conditional_edge.source)} -. "{_mermaid_label(branch_label)}" .-> {target_id}'
+                )
+            else:
+                mermaid_lines.append(
+                    f'    {_mermaid_id(conditional_edge.source)} -- "{_mermaid_label(branch_label)}" --> {target_id}'
+                )
     for command_route in result.command_routes:
+        if command_route.source in command_branch_sources:
+            continue
         for target in command_route.destinations:
             target_id = "END" if target in END_TARGETS else _mermaid_id(target)
             label = _mermaid_label(command_route.condition or "Command")

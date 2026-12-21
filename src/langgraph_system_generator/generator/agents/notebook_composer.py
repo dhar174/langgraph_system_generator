@@ -16,6 +16,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.canonical_router import (
+    CanonicalRouter,
+    canonical_router,
+)
 from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.notebook_composer_registry import (
     CanonicalRoutePreludeBuilder,
@@ -1074,6 +1078,12 @@ else:
             architecture_type,
             augmented_state_schema,
         )
+        canonical_schema = self._canonical_graph_schema(workflow_design)
+        if architecture_type == "router" and canonical_schema and canonical_router(canonical_schema):
+            state_schema.setdefault(
+                "last_routed_message_id", "Identifier of the most recent routed user message"
+            )
+            state_schema.setdefault("next_agent", "Current selected destination")
 
         # Use pattern library for known architectures
         if architecture_type == "router":
@@ -2335,6 +2345,10 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
         model_config = self.model_config
 
         if architecture_type == "router":
+            schema = self._canonical_graph_schema(workflow_design)
+            contract = canonical_router(schema) if schema else None
+            if contract is not None:
+                return self._create_canonical_router_nodes(schema, contract)
             route_specs = self._router_route_specs(nodes, workflow_design)
             routes = [name for name, _ in route_specs]
             fallback_route_spec = (
@@ -2540,6 +2554,125 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
                 CellSpec(cell_type="code", content=revise_code, section="nodes")
             )
 
+        return cells
+
+    def _create_canonical_router_nodes(
+        self, schema: Dict[str, Any], contract: CanonicalRouter
+    ) -> List[CellSpec]:
+        """Generate the declared decision writer and every canonical node."""
+        source_id = self._safe_node_identifier(contract.source, "router")
+        labels = list(contract.branches)
+        no_match = "__no_matching_route__"
+        while no_match in labels:
+            no_match = "_" + no_match
+        route_literals = ", ".join(repr(label) for label in [*labels, no_match])
+        fallback = repr(contract.fallback)
+        purposes = {
+            str(node.get("name")): str(node.get("purpose") or "")
+            for node in schema.get("nodes", []) if isinstance(node, dict)
+        }
+        route_help = "\n".join(
+            f"- {label}: {purposes.get(target) or target}"
+            for label, target in contract.branches.items()
+        )
+        targets = {
+            label: "__end__" if target in {"END", "__end__"} else target
+            for label, target in contract.branches.items()
+        }
+        return_statement = (
+            "return Command(update=updates, goto=route_targets[selected_route])"
+            if contract.mechanism == "command"
+            else "return updates"
+        )
+        command_import = (
+            "from langgraph.types import Command\n"
+            if contract.mechanism == "command"
+            else ""
+        )
+        router_code = f'''from typing import Literal
+from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.types import Overwrite
+from pydantic import BaseModel, Field
+{command_import}
+class RouteDecision(BaseModel):
+    route: Literal[{route_literals}] = Field(description="Declared route label")
+    reasoning: str = Field(description="Reason for the routing decision")
+
+def {source_id}_node(state: WorkflowState):
+    """Select a fresh route for this request using the canonical branch labels."""
+    valid_routes = {labels!r}
+    fallback = {fallback}
+    messages = state.get("messages") or []
+    latest = messages[-1] if messages else None
+    message_id = getattr(latest, "id", None)
+    fresh_message = isinstance(latest, HumanMessage) and (
+        not message_id or message_id != state.get("last_routed_message_id")
+    )
+    selected_route = None
+    reasoning = "No routing decision was available."
+    if fresh_message:
+        try:
+            llm = make_llm(temperature=0).with_structured_output(RouteDecision)
+            history = "\\n".join(str(message.content) for message in messages[-5:])
+            decision = llm.invoke([
+                SystemMessage(content=("You are a routing classifier. Choose only a declared "
+                    "route; use the designated fallback for unsupported or unclear requests. "
+                    "If no declared route fits, choose " + {no_match!r} + ". "
+                    "Routes:\\n" + {route_help!r} + "\\nFallback: " + str(fallback))),
+                HumanMessage(content="Recent conversation:\\n" + history +
+                             "\\nLatest user request: " + str(messages[-1].content)),
+            ])
+            selected_route = decision.route
+            reasoning = decision.reasoning
+        except Exception:
+            reasoning = "Router classification was unavailable."
+    if selected_route not in valid_routes:
+        selected_route = fallback
+        reasoning = "No matching route; using the declared safe route."
+    if selected_route is None:
+        raise ValueError("No valid route and no declared fallback or END route.")
+    route_targets = {targets!r}
+    updates = {{"route": selected_route, "route_reasoning": reasoning,
+               "route_history": [selected_route], "results": Overwrite({{}}),
+               "final_output": "", "next_agent": route_targets[selected_route]}}
+    if fresh_message and message_id:
+        updates["last_routed_message_id"] = message_id
+    {return_statement}'''
+        cells = [CellSpec(cell_type="code", content=router_code, section="nodes")]
+        for node in schema.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            name = str(node.get("name") or "").strip()
+            if not name or name == contract.source:
+                continue
+            role = str(node.get("role") or "").strip().lower()
+            identifier = self._safe_node_identifier(name, "node")
+            if role in {"terminal", "finish", "final", "structural"} or (
+                not role and name.lower() in {"terminal", "finish"}
+            ):
+                code = f'''def {identifier}_node(state: WorkflowState) -> dict:
+    """Preserve the preceding node's output while ending this graph."""
+    return {{}}'''
+            elif role in {"aggregator", "synthesizer"}:
+                code = f'''def {identifier}_node(state: WorkflowState) -> dict:
+    """Aggregate the declared specialist results."""
+    results = state.get("results") or {{}}
+    if not results:
+        return {{}}
+    return {{"final_output": "\\n\\n".join(str(value) for value in results.values())}}'''
+            else:
+                purpose = str(node.get("purpose") or f"Handle {name} requests")
+                code = f'''from langchain_core.messages import AIMessage, SystemMessage
+
+def {identifier}_node(state: WorkflowState) -> dict:
+    """Execute the declared specialist."""
+    response = make_llm().invoke([
+        SystemMessage(content="You are the " + {name!r} + " specialist.\\n\\nResponsibility:\\n" + {purpose!r}),
+        *(state.get("messages") or []),
+    ])
+    return {{"results": {{{name!r}: response.text}}, "final_output": response.text,
+            "messages": [AIMessage(content={name!r} + " specialist completed the task.")]}}'''
+            cells.append(CellSpec(cell_type="code", content=code, section="nodes"))
         return cells
 
     def _create_graph_cells(
@@ -2768,6 +2901,7 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             or workflow_design.get("architecture_type")
             or ""
         ).strip()
+        router_contract = canonical_router(schema)
         structural_node_definitions = self._canonical_finish_node_definition(
             architecture_type,
             node_names,
@@ -2823,6 +2957,14 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             branches = conditional_edge.get("branches")
             if not source or not isinstance(branches, dict) or not branches:
                 continue
+            if (
+                router_contract is not None
+                and source == router_contract.source
+                and router_contract.mechanism == "command"
+            ):
+                if any(str(target) in {"END", "__end__"} for target in branches.values()):
+                    route_sources_with_end.add(source)
+                continue
             for label, target in branches.items():
                 _add_route_entry(source, label, target)
 
@@ -2836,6 +2978,14 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             if isinstance(destinations, str):
                 destinations = [destinations]
             if not source or not destinations:
+                continue
+            if (
+                router_contract is not None
+                and source == router_contract.source
+                and router_contract.mechanism == "command"
+            ):
+                if any(str(target) in {"END", "__end__"} for target in destinations):
+                    route_sources_with_end.add(source)
                 continue
             for destination in destinations:
                 _add_route_entry(
@@ -2870,23 +3020,41 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
                 f"_route_from_{self._safe_node_identifier(source, 'node')}_{index}"
             )
             path_map = "{" + ", ".join(path_entries) + "}"
-            field_names = spec["field_names"]
+            is_router_source = (
+                router_contract is not None and source == router_contract.source
+            )
+            field_names = ["route"] if is_router_source else spec["field_names"]
             field_tuple = ", ".join(json.dumps(field) for field in field_names)
             if len(field_names) == 1:
                 field_tuple += ","
-            default_key = json.dumps(spec["route_keys"][0])
+            if is_router_source:
+                default_action = (
+                    f"return {json.dumps(router_contract.fallback)}"
+                    if router_contract.fallback is not None
+                    else 'raise ValueError("No valid route and no declared fallback or END route.")'
+                )
+            else:
+                default_action = f"return {json.dumps(spec['route_keys'][0])}"
             route_prelude = (
                 route_prelude_builder(source, schema) if route_prelude_builder else ""
             )
+            if is_router_source:
+                decision_code = '''    value = state.get("route")
+    if isinstance(value, str) and value in path_map:
+        return value
+'''
+            else:
+                decision_code = f'''    for field_name in ({field_tuple}):
+        value = state.get(field_name)
+        if value in path_map:
+            return value
+'''
             route_blocks.append(
                 f"""def {route_name}(state: WorkflowState):
     path_map = {path_map}
 {route_prelude}\
-    for field_name in ({field_tuple}):
-        value = state.get(field_name)
-        if value in path_map:
-            return value
-    return {default_key}
+{decision_code}\
+    {default_action}
 
 workflow.add_conditional_edges({json.dumps(source)}, {route_name}, {path_map})"""
             )
@@ -2903,6 +3071,11 @@ workflow.add_conditional_edges({json.dumps(source)}, {route_name}, {path_map})""
             if (node, "END") not in direct_edge_set
             and (node, "__end__") not in direct_edge_set
             and node not in route_sources_with_end
+            and not (
+                router_contract is not None
+                and router_contract.mechanism == "command"
+                and node == router_contract.source
+            )
         ]
         direct_edge_pairs.extend(
             (node, "END") for node in terminal_nodes_without_explicit_end
