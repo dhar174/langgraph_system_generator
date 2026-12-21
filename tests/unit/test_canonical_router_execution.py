@@ -272,6 +272,78 @@ def test_checkpointed_followup_uses_fresh_request_and_clears_old_results(mechani
     ]
 
 
+@pytest.mark.parametrize("mechanism", ["conditional_edge", "command"])
+def test_checkpointed_edit_of_same_message_id_is_reclassified(mechanism):
+    schema = _schema(mechanism=mechanism)
+    schema["checkpointing"] = True
+
+    def decision(messages):
+        return "technical" if "technical" in messages[-1].content else "billing"
+
+    graph, calls, _ = _build(schema, decision=decision)
+    config = {"configurable": {"thread_id": "edited-message"}}
+    first = graph.invoke(
+        {"messages": [HumanMessage(content="billing", id="turn-1")]}, config
+    )
+    replay = graph.invoke(
+        {"messages": [HumanMessage(content="billing", id="turn-1")]}, config
+    )
+    edited = graph.invoke(
+        {"messages": [HumanMessage(content="technical", id="turn-1")]}, config
+    )
+
+    assert first["route"] == "billing"
+    assert replay["route"] == "other"
+    assert edited["route"] == "technical"
+    assert edited["final_output"] == "result:technical_specialist"
+    assert calls == [
+        "classify",
+        "billing_specialist",
+        "unsupported_fallback",
+        "classify",
+        "technical_specialist",
+    ]
+    assert len(edited["last_routed_message_fingerprint"]) == 64
+    assert "technical" not in edited["last_routed_message_fingerprint"]
+
+
+def test_message_fingerprint_is_stable_for_reordered_content_keys():
+    schema = _schema()
+    schema["checkpointing"] = True
+    graph, calls, _ = _build(schema, decision="billing")
+    config = {"configurable": {"thread_id": "structured-message"}}
+    graph.invoke(
+        {"messages": [HumanMessage(content=[{"type": "text", "text": "billing"}], id="turn-1")]},
+        config,
+    )
+    replay = graph.invoke(
+        {"messages": [HumanMessage(content=[{"text": "billing", "type": "text"}], id="turn-1")]},
+        config,
+    )
+    assert replay["route"] == "other"
+    assert calls == ["classify", "billing_specialist", "unsupported_fallback"]
+
+
+@pytest.mark.parametrize("mechanism", ["conditional_edge", "command"])
+def test_legacy_checkpoint_without_message_fingerprint_is_not_reclassified(mechanism):
+    schema = _schema(mechanism=mechanism)
+    schema["checkpointing"] = True
+    graph, calls, _ = _build(schema, decision="billing")
+    config = {"configurable": {"thread_id": "legacy-checkpoint"}}
+    graph.invoke({"messages": [HumanMessage(content="billing", id="turn-1")]}, config)
+    graph.update_state(config, {"last_routed_message_fingerprint": ""})
+
+    replay = graph.invoke({"messages": []}, config)
+    assert replay["route"] == "other"
+    assert calls == ["classify", "billing_specialist", "unsupported_fallback"]
+
+    followup = graph.invoke(
+        {"messages": [HumanMessage(content="billing", id="turn-2")]}, config
+    )
+    assert followup["route"] == "billing"
+    assert len(followup["last_routed_message_fingerprint"]) == 64
+
+
 def test_checkpointed_missing_followup_does_not_reclassify_old_user_message():
     schema = _schema(fallback=False, end=True)
     schema["checkpointing"] = True

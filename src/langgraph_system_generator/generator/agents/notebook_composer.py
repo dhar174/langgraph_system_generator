@@ -1169,6 +1169,10 @@ else:
             state_schema.setdefault(
                 "last_routed_message_id", "Identifier of the most recent routed user message"
             )
+            state_schema.setdefault(
+                "last_routed_message_fingerprint",
+                "Fingerprint of the most recent routed user message content",
+            )
             state_schema.setdefault("next_agent", "Current selected destination")
 
         # Use pattern library for known architectures
@@ -2758,7 +2762,9 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             if chatbot
             else ""
         )
-        router_code = f'''from typing import Literal
+        router_code = f'''import hashlib
+import json
+from typing import Literal
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Overwrite
 from pydantic import BaseModel, Field
@@ -2774,8 +2780,17 @@ def {source_id}_node(state: WorkflowState):
     messages = state.get("messages") or []
     latest = next((message for message in reversed(messages) if isinstance(message, HumanMessage)), None)
     message_id = getattr(latest, "id", None)
+    message_fingerprint = None
+    if isinstance(latest, HumanMessage):
+        try:
+            message_content = json.dumps(latest.content, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            message_content = repr(latest.content)
+        message_fingerprint = hashlib.sha256(message_content.encode("utf-8", errors="surrogatepass")).hexdigest()
+    previous_fingerprint = state.get("last_routed_message_fingerprint")
     fresh_message = isinstance(latest, HumanMessage) and (
         not message_id or message_id != state.get("last_routed_message_id")
+        or bool(previous_fingerprint and message_fingerprint != previous_fingerprint)
     )
     selected_route = None
     reasoning = "No routing decision was available."
@@ -2807,6 +2822,7 @@ def {source_id}_node(state: WorkflowState):
 {chatbot_reset}\
     if fresh_message and message_id:
         updates["last_routed_message_id"] = message_id
+        updates["last_routed_message_fingerprint"] = message_fingerprint
     {return_statement}'''
         cells = [CellSpec(cell_type="code", content=router_code, section="nodes")]
         for node in schema.get("nodes", []):
