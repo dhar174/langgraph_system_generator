@@ -236,7 +236,11 @@ class RequiredToolContractRule(QAValidationRule):
         contract, planning_issues = validate_tool_data_contract(
             raw_contract, workflow, planned_tools or []
         )
-        issues.extend(issue.model_dump(exclude_none=True) for issue in planning_issues)
+        issues.extend(
+            issue.model_dump(exclude_none=True)
+            for issue in planning_issues
+            if issue.severity == "error"
+        )
         if contract is None:
             if planning_issues and all(
                 issue.severity == "warning" for issue in planning_issues

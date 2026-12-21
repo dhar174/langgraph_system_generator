@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import keyword
+import re
 from collections import Counter, deque
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -90,6 +91,107 @@ class ToolContractIssue(BaseModel):
     tool_id: str | None = None
 
 
+def parse_tool_data_contract(
+    raw: Any,
+) -> tuple[ToolDataContract | None, list[ToolContractIssue]]:
+    """Drop only malformed, unambiguous optional-only consumers before parsing."""
+    if raw is None:
+        return None, []
+    payload = raw
+    warnings: list[ToolContractIssue] = []
+    if (
+        isinstance(raw, Mapping)
+        and isinstance(raw.get("tools"), list)
+        and isinstance(raw.get("mappings"), list)
+    ):
+        tools = raw["tools"]
+        mappings = raw["mappings"]
+        ids = Counter(
+            item.get("tool_id")
+            for item in tools
+            if isinstance(item, Mapping) and isinstance(item.get("tool_id"), str)
+        )
+        source_ids = {
+            source.get("tool_id")
+            for item in mappings
+            if isinstance(item, Mapping)
+            for source in [item.get("from", item.get("source"))]
+            if isinstance(source, Mapping)
+            and source.get("kind") == "tool"
+            and isinstance(source.get("tool_id"), str)
+        }
+        discarded: set[str] = set()
+        for item in tools:
+            if not isinstance(item, Mapping) or item.get("required") is not False:
+                continue
+            tool_id = item.get("tool_id")
+            if (
+                not isinstance(tool_id, str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tool_id)
+                or ids[tool_id] != 1
+                or tool_id in source_ids
+            ):
+                continue
+            try:
+                ContractTool.model_validate(item)
+            except ValidationError:
+                discarded.add(tool_id)
+                warnings.append(
+                    ToolContractIssue(
+                        code="invalid_optional_consumer",
+                        severity="warning",
+                        tool_id=tool_id,
+                        message=f"Optional consumer '{tool_id}' has an invalid declaration and was omitted from required dataflow.",
+                    )
+                )
+        if discarded:
+            payload = dict(raw)
+            payload["tools"] = [
+                item
+                for item in tools
+                if not isinstance(item, Mapping)
+                or not isinstance(item.get("tool_id"), str)
+                or item.get("tool_id") not in discarded
+            ]
+            payload["mappings"] = [
+                item
+                for item in mappings
+                if not (
+                    isinstance(item, Mapping)
+                    and isinstance(item.get("to", item.get("target")), Mapping)
+                    and item.get("to", item.get("target")).get("kind") == "tool"
+                    and isinstance(
+                        item.get("to", item.get("target")).get("tool_id"), str
+                    )
+                    and item.get("to", item.get("target")).get("tool_id") in discarded
+                )
+            ]
+    try:
+        return ToolDataContract.model_validate(payload), warnings
+    except ValidationError as exc:
+        errors = exc.errors(
+            include_input=False, include_url=False, include_context=False
+        )
+        locations = [".".join(str(part) for part in error["loc"]) for error in errors]
+        raw_tools = raw.get("tools") if isinstance(raw, Mapping) else None
+        optional_only = (
+            isinstance(raw_tools, list)
+            and bool(raw_tools)
+            and all(
+                isinstance(item, Mapping) and item.get("required") is False
+                for item in raw_tools
+            )
+        )
+        return None, [
+            *warnings,
+            ToolContractIssue(
+                code="invalid_contract",
+                message="Invalid tool data contract at: " + ", ".join(locations),
+                severity="warning" if optional_only else "error",
+            ),
+        ]
+
+
 def _compatible(source: FieldType, target: FieldType) -> bool:
     return source == target or (source == "integer" and target == "number")
 
@@ -139,37 +241,13 @@ def validate_tool_data_contract(
     A successful result checks the declaration, not generated code or execution.
     Candidate-specific QA must independently establish the implemented path.
     """
-    if raw is None:
-        return None, []
-    try:
-        contract = ToolDataContract.model_validate(raw)
-    except ValidationError as exc:
-        errors = exc.errors(
-            include_input=False, include_url=False, include_context=False
-        )
-        locations = [".".join(str(part) for part in error["loc"]) for error in errors]
-        raw_tools = raw.get("tools") if isinstance(raw, Mapping) else None
-        optional_only = (
-            isinstance(raw_tools, list)
-            and bool(raw_tools)
-            and all(
-                isinstance(item, Mapping) and item.get("required") is False
-                for item in raw_tools
-            )
-        )
-        return None, [
-            ToolContractIssue(
-                code="invalid_contract",
-                message="Invalid tool data contract at: " + ", ".join(locations),
-                severity="warning" if optional_only else "error",
-            )
-        ]
-
-    issues: list[ToolContractIssue] = []
+    contract, issues = parse_tool_data_contract(raw)
+    if contract is None:
+        return None, issues
     by_id = {tool.tool_id: tool for tool in contract.tools}
     required = {tool.tool_id for tool in contract.tools if tool.required}
     if not required:
-        return contract, []
+        return contract, issues
 
     def add(code: str, message: str, tool_id: str | None = None) -> None:
         issues.append(ToolContractIssue(code=code, message=message, tool_id=tool_id))

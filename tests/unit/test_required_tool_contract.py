@@ -298,6 +298,46 @@ def test_optional_consumer_alone_does_not_satisfy_required_output(
     )
 
 
+@pytest.mark.parametrize(
+    "case", ["producer", "missing_flag", "ambiguous_flag", "duplicate_id"]
+)
+def test_malformed_optional_is_not_filtered_when_ambiguous_or_a_producer(
+    budget_workflow, planned_tools, case
+):
+    workflow = deepcopy(budget_workflow)
+    contract = workflow["tool_data_contract"]
+    optional = {
+        "tool_id": "optional_observer",
+        "node": "observe",
+        "required": False,
+        "execution_path": "deterministic_node",
+        "inputs": {"amount": "unknown_type"},
+        "outputs": {},
+    }
+    if case == "producer":
+        contract["mappings"].append(
+            {
+                "from": _endpoint("tool", "amount", "optional_observer"),
+                "to": _endpoint("tool", "total_income", "schema_validator"),
+                "state_field": "processed_income",
+            }
+        )
+    elif case == "missing_flag":
+        optional.pop("required")
+    elif case == "ambiguous_flag":
+        optional["required"] = "false"
+    else:
+        optional["tool_id"] = "data_processor"
+    contract["tools"].append(optional)
+    with pytest.raises(GenerationError) as error:
+        ToolchainEngineer._planning_result(
+            workflow, planned_tools, ToolPlanningFeedback()
+        )
+    assert any(
+        issue["code"] == "invalid_contract" for issue in error.value.details["issues"]
+    )
+
+
 def test_unplanned_graph_claim_is_not_marked_executable():
     from langgraph_system_generator.qa.summary import build_tool_contract_summary
 
@@ -357,8 +397,9 @@ async def test_real_design_and_planner_paths_keep_the_contract(budget_workflow):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("execution_path", ["deterministic_node", "tool_node"])
+@pytest.mark.parametrize("malformed_optional", [False, True])
 async def test_composed_budget_graph_consumes_real_tool_results(
-    budget_workflow, planned_tools, execution_path
+    budget_workflow, planned_tools, execution_path, malformed_optional
 ):
     """Exercise generated node/graph cells with two synthetic tools and a fake model."""
     from langchain_core.messages import AIMessage
@@ -366,6 +407,24 @@ async def test_composed_budget_graph_consumes_real_tool_results(
     workflow = deepcopy(budget_workflow)
     workflow["tool_data_contract"]["tools"][0]["execution_path"] = execution_path
     workflow["tool_reachability"][0]["execution_path"] = execution_path
+    if malformed_optional:
+        workflow["tool_data_contract"]["tools"].append(
+            {
+                "tool_id": "optional_observer",
+                "node": "observe",
+                "required": False,
+                "execution_path": "deterministic_node",
+                "inputs": {"amount": "unknown_type"},
+                "outputs": {},
+            }
+        )
+        workflow["tool_data_contract"]["mappings"].append(
+            {
+                "from": _endpoint("tool", "monthly_income", "data_processor"),
+                "to": _endpoint("tool", "amount", "optional_observer"),
+                "state_field": "optional_income",
+            }
+        )
     workflow["entry_point"] = "choose"
     workflow["nodes"] = [
         {"name": "choose", "purpose": "choose budget or other"},
@@ -384,9 +443,9 @@ async def test_composed_budget_graph_consumes_real_tool_results(
     workflow["terminal_nodes"] = ["result", "other"]
     workflow["checkpointing"] = False
     tools = [item.model_dump() for item in planned_tools]
-    assert not validate_tool_data_contract(
-        workflow["tool_data_contract"], workflow, tools
-    )[1]
+    planning_feedback = ToolPlanningFeedback()
+    ToolchainEngineer._planning_result(workflow, planned_tools, planning_feedback)
+    assert bool(planning_feedback.warnings) is malformed_optional
 
     sources = {
         "data_processor": '''from langchain_core.tools import tool

@@ -30,7 +30,10 @@ from langgraph_system_generator.generator.notebook_composer_registry import (
 from langgraph_system_generator.generator.graph_design_registry import (
     normalize_graph_schema_payload,
 )
-from langgraph_system_generator.generator.tool_contract import validate_tool_data_contract
+from langgraph_system_generator.generator.tool_contract import (
+    parse_tool_data_contract,
+    validate_tool_data_contract,
+)
 from langgraph_system_generator.generator.tool_dependency_utils import (
     DependencyAccumulator,
     accumulate_tool_dependencies,
@@ -1148,9 +1151,9 @@ class WorkflowState(MessagesState):
 
         raw_contract = workflow_design.get("tool_data_contract")
         if isinstance(raw_contract, dict) and any(isinstance(item, dict) and item.get("required") is True for item in raw_contract.get("tools", [])):
-            from langgraph_system_generator.generator.tool_contract import ToolDataContract
-
-            contract = ToolDataContract.model_validate(raw_contract)
+            contract, _ = parse_tool_data_contract(raw_contract)
+            if contract is None:
+                raise GenerationError("Required tool contract is invalid.", code="required_tool_contract_invalid", phase="notebook_composition", status_code=422)
             if any(tool.required for tool in contract.tools):
                 field_types = {"string": "str", "number": "float", "integer": "int", "boolean": "bool", "object": "dict", "array": "list"}
                 for name, kind in contract.state_fields.items():
@@ -1778,9 +1781,9 @@ Generate the complete Python function implementation."""
 
         raw_contract = workflow_design.get("tool_data_contract")
         if isinstance(raw_contract, dict) and any(isinstance(item, dict) and item.get("required") is True for item in raw_contract.get("tools", [])):
-            from langgraph_system_generator.generator.tool_contract import ToolDataContract
-
-            contract = ToolDataContract.model_validate(raw_contract)
+            contract, _ = parse_tool_data_contract(raw_contract)
+            if contract is None:
+                raise GenerationError("Required tool contract is invalid.", code="required_tool_contract_invalid", phase="notebook_composition", status_code=422)
             required = [tool for tool in contract.tools if tool.required]
             if required:
                 cells.append(CellSpec(cell_type="code", content=RUNTIME_HELPER, section="nodes"))

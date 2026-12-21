@@ -52,7 +52,10 @@ optional producer or use an optional consumer as its only required output path.
 An additional optional consumer does not block an otherwise valid required path.
 Invalid required bindings or incompatible mappings fail with structured
 planning evidence before notebook composition. Unsupported optional-only
-contracts remain advisory.
+contracts remain advisory. A malformed optional consumer is omitted with an
+advisory only when its ID is unique and no mapping uses it as a producer.
+Missing or ambiguous required flags, duplicate IDs, and malformed optional
+producers remain blocking rather than being silently discarded.
 
 The composer binds each required tool by canonical ID and emits a node that
 checks input and output field types and writes only explicitly mapped state.
