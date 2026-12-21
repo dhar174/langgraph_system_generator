@@ -790,6 +790,121 @@ async def test_generate_artifacts_surfaces_tool_planning_feedback_as_warnings(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("surface", "passed", "matching_candidate", "expected_status", "expected_validation"),
+    [
+        ("package", True, True, "passed", "static_verified"),
+        ("package", False, True, "failed", "blocked"),
+        ("package", True, False, "not_run", "unverified"),
+        ("package", False, False, "not_run", "unverified"),
+        ("api", True, True, "passed", "static_verified"),
+        ("api", False, True, "failed", "blocked"),
+        ("api", True, False, "not_run", "unverified"),
+    ],
+)
+async def test_required_tool_summary_tracks_selected_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+    passed: bool,
+    matching_candidate: bool,
+    expected_status: str,
+    expected_validation: str,
+):
+    import langgraph_system_generator.cli as cli_module
+    from langgraph_system_generator.qa.outcomes import notebook_candidate_id
+    import nbformat
+
+    monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
+    original_builder = cli_module._build_stub_result
+
+    def build_stub_with_required_tool(prompt: str, agent_type: str | None = None):
+        result = original_builder(prompt, agent_type=agent_type)
+        contract = {
+            "tools": [
+                {
+                    "tool_id": "processor",
+                    "required": True,
+                    "execution_path": "deterministic_node",
+                    "node": "calculate",
+                }
+            ]
+        }
+        result["workflow_design"]["tool_data_contract"] = contract
+        result["tools_plan"] = [{"tool_id": "processor", "status": "ready"}]
+        # Keep the contract in the selected workflow so the separate public
+        # packaging path must use the same source as graph packaging.
+        result["graph_exports"] = {
+            "schema": {
+                "tool_reachability": [
+                    {
+                        "tool_id": "processor",
+                        "execution_path": "deterministic_node",
+                        "node": "calculate",
+                    }
+                ]
+            }
+        }
+        selected_candidate = cli_module.candidate_id(result["generated_cells"])
+        result["qa_reports"] = [
+            {
+                "check_name": "Required Tool Data Contract",
+                "rule_id": "required_tool_data_contract",
+                "passed": passed,
+                "severity": "error",
+                "stage": "static",
+                "message": "Synthetic required-tool check.",
+                "evidence": {
+                    "candidate_id": (
+                        selected_candidate if matching_candidate else "f" * 64
+                    ),
+                    "required_tool_ids": ["processor"],
+                },
+            }
+        ]
+        return result
+
+    monkeypatch.setattr(cli_module, "_build_stub_result", build_stub_with_required_tool)
+    output = tmp_path / surface
+    if surface == "package":
+        artifacts = await cli_module.generate_artifacts(
+            "Budget fixture", output_dir=output, mode="stub", formats=["ipynb"]
+        )
+        manifest = artifacts["manifest"]
+    else:
+        from langgraph_system_generator.api import server
+
+        monkeypatch.setattr(server, "_shutting_down", False)
+        monkeypatch.setattr(server, "_BASE_OUTPUT", tmp_path)
+        monkeypatch.setattr(server, "generate_artifacts", cli_module.generate_artifacts)
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/generate",
+                json={
+                    "prompt": "Budget fixture",
+                    "mode": "stub",
+                    "output_dir": str(output),
+                    "formats": ["ipynb"],
+                },
+            )
+        assert response.status_code == 200, response.text
+        manifest = response.json()["manifest"]
+
+    summary = manifest["tool_contract_summary"]
+    selected_candidate = manifest["generation_outcome"]["candidate"]["sha256"]
+    assert summary["qa_evidence"]["required_tool_validation"] == {
+        "candidate_id": selected_candidate,
+        "status": expected_status,
+        "scope": "static_structure",
+    }
+    category = "executable_tools" if passed and matching_candidate else "unclassified_tools"
+    assert summary[category][0]["validation"] == expected_validation
+    notebook = nbformat.read(manifest["notebook_path"], as_version=4)
+    assert notebook_candidate_id(notebook) == selected_candidate
+
+
+@pytest.mark.asyncio
 async def test_generate_artifacts_surfaces_notebook_composition_feedback_as_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

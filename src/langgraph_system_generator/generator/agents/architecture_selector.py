@@ -11,9 +11,11 @@ from typing import Any, Dict, List
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+from openai import LengthFinishReasonError
 from pydantic import ValidationError
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.architecture_registry import (
     ArchitectureRegistry,
     get_default_architecture_registry,
@@ -28,6 +30,7 @@ from langgraph_system_generator.generator.state import (
     DocsRetrievalFeedback,
 )
 from langgraph_system_generator.generator.utils import (
+    OutputLimitError,
     extract_json_from_llm_response,
     get_message_text,
 )
@@ -87,6 +90,7 @@ class ArchitectureSelector:
         docs_context: List[DocSnippet],
         *,
         mode: str | None = None,
+        generation_intent: GenerationIntent | None = None,
     ) -> ArchitectureSelectionResult:
         """Select router vs subagents vs hybrid vs autoagent pattern."""
 
@@ -144,6 +148,9 @@ Return a JSON object with this structure:
             content=f"""Requirements:
 {constraints_text}
 
+Intake intent (advisory, distinguish deliverable from runtime):
+{generation_intent.model_dump_json() if generation_intent else "not available"}
+
 Documentation Context:
 {docs_text}
 
@@ -175,14 +182,17 @@ Recommend the best architecture."""
                     safe_exception_summary(exc),
                 )
 
-        response = await self.llm.ainvoke(messages)
-
+        response_received = False
         try:
+            response = await self.llm.ainvoke(messages)
+            response_received = True
             result = extract_json_from_llm_response(get_message_text(response))
             return self._normalize_selection_result(
                 result, docs_considered=docs_considered
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:
+            if not response_received and not isinstance(exc, OutputLimitError):
+                raise
             reason = (
                 f"Architecture selection fallback used: {safe_exception_summary(exc)}"
             )
@@ -204,6 +214,7 @@ Recommend the best architecture."""
                 ArchitectureSelectionResult,
                 method="json_schema",
                 strict=True,
+                include_raw=True,
             )
         except (NotImplementedError, TypeError, ValueError) as exc:
             logger.debug(
@@ -244,6 +255,12 @@ Recommend the best architecture."""
                     payload,
                     docs_considered=docs_considered,
                 )
+            except LengthFinishReasonError:
+                raise OutputLimitError(
+                    "Model response was incomplete due to the output token limit."
+                ) from None
+            except OutputLimitError:
+                raise
             except (ValueError, KeyError, TypeError, ValidationError) as exc:
                 validation_errors.append(safe_exception_summary(exc))
 
@@ -255,6 +272,11 @@ Recommend the best architecture."""
     def _coerce_selection_payload(self, result: Any) -> Any:
         """Convert structured-output responses into the normal selection payload."""
 
+        if isinstance(result, dict) and "raw" in result:
+            get_message_text(result["raw"])
+            if result.get("parsing_error") is not None or result.get("parsed") is None:
+                raise ValueError("Structured architecture response was invalid.")
+            result = result["parsed"]
         if isinstance(result, ArchitectureSelectionResult):
             return result.model_dump()
         if hasattr(result, "model_dump"):

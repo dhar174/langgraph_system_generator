@@ -7,10 +7,9 @@ from typing import Any, Mapping
 from langgraph_system_generator.generator.architecture_registry import (
     get_default_architecture_registry,
 )
+from langgraph_system_generator.utils.model_compatibility import OPENAI_MODEL_PROFILES
 
-SUPPORTED_OPENAI_MODELS = frozenset(
-    {"gpt-6-luna", "gpt-5.2", "gpt-5.1"}
-)
+SUPPORTED_OPENAI_MODELS = frozenset(OPENAI_MODEL_PROFILES)
 
 SUPPORTED_AGENT_TYPES = frozenset(
     get_default_architecture_registry().selectable_architecture_types()

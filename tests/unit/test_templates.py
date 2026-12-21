@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+
+import pytest
+
 from langgraph_system_generator.notebook import templates
 from langgraph_system_generator.utils.model_compatibility import (
     DEFAULT_MODEL,
@@ -44,20 +48,38 @@ def test_configuration_cell_includes_keys_and_model():
     assert f'MODEL = os.getenv("MODEL", {repr("gpt-test")})' in code
 
 
-def test_default_configuration_cell_uses_responses_for_luna():
+def test_default_configuration_cell_uses_responses_for_luna(monkeypatch):
+    for variable in (
+        "MODEL", "OPENAI_API_BASE", "OPENAI_BASE_URL",
+        "LNF_NOTEBOOK_MODEL", "LNF_NOTEBOOK_REASONING_EFFORT",
+    ):
+        monkeypatch.delenv(variable, raising=False)
     code = templates.configuration_cell()[1].content
     assert f'MODEL = os.getenv("MODEL", {DEFAULT_MODEL!r})' in code
-    assert f"if model == {DEFAULT_MODEL!r}" in code
     assert 'API_BASE = os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL")' in code
     assert (
         f"API_BASE in (None, \"\", {OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r})"
         in code
     )
-    assert "use_responses_api=True" in code
-    assert 'reasoning={"effort": "low"}' in code
-    assert 'output_version="responses/v1"' in code
-    assert 'kwargs["temperature"] = temperature' in code
     compile(code, "default-configuration-cell", "exec")
+    runtime_code = code[code.index("MODEL = "):code.index('if not os.environ.get("OPENAI_API_KEY")')]
+    namespace = {"os": os, "ChatOpenAI": dict}
+    exec(runtime_code, namespace)
+    make_llm = namespace["make_llm"]
+    assert make_llm() == {
+        "model": DEFAULT_MODEL, "use_responses_api": True,
+        "output_version": "responses/v1", "reasoning": {"effort": "low"},
+    }
+    assert make_llm(reasoning_effort="none")["reasoning"] == {"effort": "none"}
+    with pytest.raises(ValueError, match="unsupported"):
+        make_llm(model="gpt-6.3-astra", reasoning_effort="none")
+
+    monkeypatch.setenv("OPENAI_API_BASE", "https://provider.example/v1")
+    exec(runtime_code, namespace)
+    assert namespace["make_llm"](temperature=0.4) == {
+        "model": DEFAULT_MODEL, "base_url": "https://provider.example/v1",
+        "temperature": 0.4,
+    }
 
 
 def test_build_graph_cells_uses_create_agent_system_prompt():

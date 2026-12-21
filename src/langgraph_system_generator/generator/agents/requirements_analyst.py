@@ -11,6 +11,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.intent import (
+    normalize_dialog_role,
+    normalize_generation_intent,
+)
 from langgraph_system_generator.generator.state import (
     build_constraint_type_registry,
     Constraint,
@@ -19,6 +23,7 @@ from langgraph_system_generator.generator.state import (
     RequirementsFeedback,
 )
 from langgraph_system_generator.generator.utils import (
+    OutputLimitError,
     extract_json_from_llm_response,
     get_message_text,
 )
@@ -89,8 +94,26 @@ class RequirementsAnalyst:
                 '      "explanation": "why this constraint was extracted"\n'
                 "    }\n"
                 "  ],\n"
-                '  "clarification_questions": ["question to ask only if needed"]\n'
+                '  "clarification_questions": ["question to ask only if needed"],\n'
+                '  "intent": {\n'
+                '    "artifact_kind": {"value": null, "status": "unknown", "source": null},\n'
+                '    "runtime_kind": "unknown",\n'
+                '    "application_objective": {"value": null, "status": "unknown", "source": null},\n'
+                '    "inputs": {"items": [], "status": "unknown"},\n'
+                '    "outputs": {"items": [], "status": "unknown"},\n'
+                '    "explicit_constraints": {"items": [], "status": "unknown"},\n'
+                '    "required_capabilities": {"items": [], "status": "unknown"},\n'
+                '    "success_scenarios": {"items": [], "status": "unknown"},\n'
+                '    "runtime_credential_need": {"value": null, "status": "unknown", "source": null},\n'
+                '    "requested_architecture": {"value": null, "status": "unknown", "source": null},\n'
+                '    "inferred_strategy": {"value": null, "status": "unknown", "source": null}\n'
+                '  }\n'
                 "}\n\n"
+                'FACT is {"value": "short description or null", "status": "explicit|assumed|ambiguous|unknown|unavailable", "source": {"role": "user|assistant|system|request_summary", "turn": 1} or null}.\n'
+                'FACTS is {"items": [FACT], "status": "explicit|assumed|ambiguous|unknown|unavailable"}; use [] for unknown or unavailable.\n'
+                "Use at most 12 items per list and 300 characters per value. Only mark free-text facts explicit when their value appears verbatim in the cited user turn; use assumed for paraphrases. Do not include credentials or raw dialog.\n"
+                "Use runtime_kind application, notebook_authoring, or unknown. Separate the notebook deliverable from what its application does at runtime. An assistant that generates notebooks is a different runtime objective.\n"
+                "The generated runtime's credential need is separate from the generation provider: value must be required or not_required; use status unknown and null when not specified. Do not infer an architecture from the word notebook.\n"
                 "Rules:\n"
                 "- Use only the available constraint types listed above.\n"
                 "- Omit any constraint type that is not justified by the prompt.\n"
@@ -130,7 +153,7 @@ class RequirementsAnalyst:
                 )
                 content = str(getattr(message, "content", ""))
 
-            role = role.strip().lower() or "user"
+            role = normalize_dialog_role(role)
             content = content.strip()
             if content:
                 normalized.append({"role": role, "content": content})
@@ -331,13 +354,16 @@ class RequirementsAnalyst:
 
         analysis_prompt = self._build_analysis_prompt()
         user_message = HumanMessage(content=prompt)
-        response = await self.llm.ainvoke([analysis_prompt, user_message])
 
         fallback_used = False
         fallback_reason: str | None = None
         clarification_questions: List[str] = []
+        constraints_data: Any = None
+        response_received = False
 
         try:
+            response = await self.llm.ainvoke([analysis_prompt, user_message])
+            response_received = True
             constraints_data = extract_json_from_llm_response(
                 get_message_text(response)
             )
@@ -350,6 +376,8 @@ class RequirementsAnalyst:
                     "No constraints were extracted from the model response."
                 )
         except (ValueError, KeyError, TypeError) as exc:
+            if not response_received and not isinstance(exc, OutputLimitError):
+                raise
             fallback_used = True
             fallback_reason = (
                 f"Requirements extraction fallback used: {safe_exception_summary(exc)}"
@@ -363,20 +391,46 @@ class RequirementsAnalyst:
             fallback_reason=fallback_reason,
             clarification_questions=clarification_questions,
         )
-        return RequirementsAnalysis(constraints=constraints, feedback=feedback)
+        intent = normalize_generation_intent(
+            prompt,
+            payload=constraints_data.get("intent") if isinstance(constraints_data, dict) else None,
+            unavailable=not isinstance(constraints_data, dict) or constraints_data.get("intent") is None,
+        )
+        return RequirementsAnalysis(constraints=constraints, feedback=feedback, generation_intent=intent)
 
     async def analyze_dialog(
         self,
         messages: Sequence[Mapping[str, Any] | str | Any],
         *,
         existing_constraints: Sequence[Constraint] | None = None,
+        prompt_summary: str | None = None,
     ) -> RequirementsAnalysis:
-        """Extract and refine constraints from a multi-turn requirements dialog."""
+        """Extract constraints from the dialog and use the summary only for intent."""
 
         normalized_messages = self._normalize_dialog_messages(messages)
         dialog_text = self._dialog_to_prompt(normalized_messages)
         if not dialog_text:
-            return await self.analyze("")
+            analysis = await self.analyze("")
+            if prompt_summary:
+                intent = normalize_generation_intent(
+                    prompt_summary, messages, unavailable=True
+                )
+                return analysis.model_copy(update={"generation_intent": intent})
+            return analysis
+
+        summary_note = ""
+        if prompt_summary and not any(
+            message["role"] == "user" and message["content"] == prompt_summary.strip()
+            for message in normalized_messages
+        ):
+            summary_note = (
+                "\n\nSeparate request summary for intent only (not a dialog turn):\n"
+                f"{prompt_summary}\n"
+                "Use this only to interpret intent, never to add or alter constraints. "
+                "Actual user dialog turns take precedence on conflict. "
+                "If cited, its role is request_summary and its turn is "
+                f"{len(normalized_messages) + 1}; it is not user-turn provenance."
+            )
 
         prior_payload = [
             constraint.model_dump(mode="json")
@@ -389,17 +443,21 @@ class RequirementsAnalyst:
                 "Prior constraints already accepted by the generator:\n"
                 f"{json.dumps(prior_payload, indent=2)}\n\n"
                 "Return the full refined constraint set that should drive generation."
+                f"{summary_note}"
             )
-        )
-        response = await self.llm.ainvoke(
-            [self._build_analysis_prompt(dialog_mode=True), user_message]
         )
 
         fallback_used = False
         fallback_reason: str | None = None
         clarification_questions: List[str] = []
+        constraints_data: Any = None
+        response_received = False
 
         try:
+            response = await self.llm.ainvoke(
+                [self._build_analysis_prompt(dialog_mode=True), user_message]
+            )
+            response_received = True
             constraints_data = extract_json_from_llm_response(
                 get_message_text(response)
             )
@@ -412,6 +470,8 @@ class RequirementsAnalyst:
                     "No constraints were extracted from the model response."
                 )
         except (ValueError, KeyError, TypeError) as exc:
+            if not response_received and not isinstance(exc, OutputLimitError):
+                raise
             fallback_used = True
             fallback_reason = (
                 f"Requirements dialog fallback used: {safe_exception_summary(exc)}"
@@ -436,4 +496,10 @@ class RequirementsAnalyst:
             clarification_questions=clarification_questions,
             constraint_changes=changes,
         )
-        return RequirementsAnalysis(constraints=constraints, feedback=feedback)
+        intent = normalize_generation_intent(
+            prompt_summary or "",
+            normalized_messages,
+            payload=constraints_data.get("intent") if isinstance(constraints_data, dict) else None,
+            unavailable=not isinstance(constraints_data, dict) or constraints_data.get("intent") is None,
+        )
+        return RequirementsAnalysis(constraints=constraints, feedback=feedback, generation_intent=intent)

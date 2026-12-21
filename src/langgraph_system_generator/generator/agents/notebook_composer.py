@@ -16,6 +16,11 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
+from langgraph_system_generator.generator.canonical_router import (
+    CanonicalRouter,
+    canonical_router,
+)
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.notebook_composer_registry import (
     CanonicalRoutePreludeBuilder,
     NotebookComposerContext,
@@ -24,6 +29,10 @@ from langgraph_system_generator.generator.notebook_composer_registry import (
 )
 from langgraph_system_generator.generator.graph_design_registry import (
     normalize_graph_schema_payload,
+)
+from langgraph_system_generator.generator.tool_contract import (
+    parse_tool_data_contract,
+    validate_tool_data_contract,
 )
 from langgraph_system_generator.generator.tool_dependency_utils import (
     DependencyAccumulator,
@@ -51,12 +60,15 @@ from langgraph_system_generator.patterns import (
     SubagentsPattern,
 )
 from langgraph_system_generator.patterns.utils import render_additional_fields
-from langgraph_system_generator.utils.error_handling import safe_exception_summary
-from langgraph_system_generator.utils.config import ModelConfig, settings
-from langgraph_system_generator.utils.model_compatibility import (
-    LUNA_MODEL,
-    OPENAI_BASE_URL,
+from langgraph_system_generator.notebook.required_tool_execution import (
+    RUNTIME_HELPER,
+    required_state_consumer_code,
+    required_tool_node_code,
 )
+from langgraph_system_generator.utils.error_handling import GenerationError, safe_exception_summary
+from langgraph_system_generator.utils.config import ModelConfig, settings
+from langgraph_system_generator.notebook.templates import runtime_model_options_source
+from langgraph_system_generator.utils.model_compatibility import OPENAI_BASE_URL
 
 
 _T = TypeVar("_T")
@@ -188,6 +200,10 @@ class NotebookComposer:
             model=model,
             model_config=self.model_config,
             chat_openai_class=ChatOpenAI,
+        )
+        # Per-response generation budgets are not settings for the generated app.
+        self.model_config = self.model_config.model_copy(
+            update={"max_tokens": None, "reasoning_effort": None}
         )
         self.registry = (
             registry.clone()
@@ -586,6 +602,8 @@ class NotebookComposer:
         tools: List[Dict[str, Any]],
         architecture: Dict[str, Any],
         tool_planning_feedback: ToolPlanningFeedback | None = None,
+        *,
+        generation_intent: GenerationIntent | None = None,
     ) -> NotebookCompositionResult:
         """Generate complete notebook cells plus composition metadata.
 
@@ -598,12 +616,29 @@ class NotebookComposer:
         Returns:
             Structured notebook composition output
         """
+        # Work with a local copy; the intake sidecar is read-only context.
+        workflow_design = dict(workflow_design)
+        if generation_intent is not None:
+            workflow_design["_generation_intent"] = generation_intent.model_dump_json()
         # Ensure architecture_type is in workflow_design for pattern selection
         if (
             "architecture_type" not in workflow_design
             and "architecture_type" in architecture
         ):
             workflow_design["architecture_type"] = architecture["architecture_type"]
+
+        contract, contract_issues = validate_tool_data_contract(
+            workflow_design.get("tool_data_contract"), workflow_design, tools
+        )
+        blocking = [issue for issue in contract_issues if issue.severity == "error"]
+        if blocking:
+            raise GenerationError(
+                "The required tool data contract could not be composed.",
+                code="required_tool_contract_invalid",
+                phase="notebook_composition",
+                details={"issues": [issue.model_dump(exclude_none=True) for issue in blocking]},
+                status_code=422,
+            )
 
         feedback = NotebookCompositionFeedback(
             resolved_model=self.model_config.model,
@@ -616,6 +651,7 @@ class NotebookComposer:
             workflow_design=workflow_design,
             tools=tools,
             architecture=architecture,
+            generation_intent=generation_intent,
             dependency_plan=dependency_plan,
             feedback=feedback,
             tool_planning_feedback=(
@@ -665,6 +701,70 @@ class NotebookComposer:
                 section_cells.extend(
                     await self._resolve_builder_output(hook(self, context))
                 )
+
+            # Architecture-specific builders can bypass _create_node_cells.
+            # Replace their matching functions before graph registration.
+            if section_name == "nodes" and contract is not None:
+                required = [tool for tool in contract.tools if tool.required]
+                if required:
+                    overrides = {
+                        f"{tool.node}_node": required_tool_node_code(contract, tool.tool_id)
+                        for tool in required
+                    }
+                    consumers = sorted(
+                        {
+                            mapping.consumer_node
+                            for mapping in contract.mappings
+                            if mapping.consumer_node is not None
+                        }
+                    )
+                    overrides.update(
+                        {
+                            f"{consumer}_node": required_state_consumer_code(contract, consumer)
+                            for consumer in consumers
+                        }
+                    )
+                    replaced = set()
+                    for index, cell in enumerate(section_cells):
+                        if cell.cell_type != "code":
+                            continue
+                        try:
+                            tree = ast.parse(cell.content)
+                        except SyntaxError:
+                            continue
+                        lines = cell.content.splitlines(keepends=True)
+                        for function in reversed(tree.body):
+                            if (
+                                not isinstance(function, ast.FunctionDef)
+                                or function.name not in overrides
+                            ):
+                                continue
+                            first_line = min(
+                                [
+                                    function.lineno,
+                                    *(item.lineno for item in function.decorator_list),
+                                ]
+                            )
+                            lines[first_line - 1 : function.end_lineno] = [
+                                overrides[function.name] + "\n"
+                            ]
+                            replaced.add(function.name)
+                        section_cells[index] = cell.model_copy(
+                            update={"content": "".join(lines)}
+                        )
+                    section_cells.append(
+                        CellSpec(cell_type="code", content=RUNTIME_HELPER, section="nodes")
+                    )
+                    for name, code in overrides.items():
+                        if name in replaced:
+                            continue
+                        section_cells.append(
+                            CellSpec(
+                                cell_type="code",
+                                content=code,
+                                section="nodes",
+                            )
+                        )
 
             if section_cells:
                 feedback.sections_built.append(section_name)
@@ -1000,24 +1100,22 @@ else:
         config_lines.extend(
             [
                 "",
+                runtime_model_options_source(),
+                "",
                 "def make_llm(",
                 "    *,",
                 "    model: str = MODEL,",
                 "    temperature: float = TEMPERATURE,",
                 "    max_tokens: int | None = MAX_TOKENS,",
+                "    reasoning_effort: str | None = None,",
                 "):",
                 '    """Construct a ChatOpenAI client from notebook-level settings."""',
-                "    kwargs: dict[str, object] = {",
-                '        "model": model,',
-                "    }",
-                f"    if model == {LUNA_MODEL!r} and not CUSTOM_LLM_PROVIDER and API_BASE in ({OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}):",
-                "        kwargs.update(",
-                "            use_responses_api=True,",
-                '            reasoning={"effort": "low"},',
-                '            output_version="responses/v1",',
-                "        )",
-                "    else:",
-                '        kwargs["temperature"] = temperature',
+                "    kwargs = _runtime_model_options(",
+                "        model,",
+                f"        first_party=not CUSTOM_LLM_PROVIDER and API_BASE in ({OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}),",
+                "        reasoning_effort=reasoning_effort,",
+                "        temperature=temperature,",
+                "    )",
                 "    if not API_BASE:",
                 '        raise ValueError("Set LNF_NOTEBOOK_API_BASE for this provider.")',
                 "    parsed = urlsplit(API_BASE)",
@@ -1066,6 +1164,16 @@ else:
             architecture_type,
             augmented_state_schema,
         )
+        canonical_schema = self._canonical_graph_schema(workflow_design)
+        if architecture_type == "router" and canonical_schema and canonical_router(canonical_schema):
+            state_schema.setdefault(
+                "last_routed_message_id", "Identifier of the most recent routed user message"
+            )
+            state_schema.setdefault(
+                "last_routed_message_fingerprint",
+                "Fingerprint of the most recent routed user message content",
+            )
+            state_schema.setdefault("next_agent", "Current selected destination")
 
         # Use pattern library for known architectures
         if architecture_type == "router":
@@ -1103,6 +1211,19 @@ class WorkflowState(MessagesState):
     Inherits from MessagesState to maintain conversation history.
     \"\"\"
 {fields if fields else "    pass"}"""
+
+        raw_contract = workflow_design.get("tool_data_contract")
+        if isinstance(raw_contract, dict) and any(isinstance(item, dict) and item.get("required") is True for item in raw_contract.get("tools", [])):
+            contract, _ = parse_tool_data_contract(raw_contract)
+            if contract is None:
+                raise GenerationError("Required tool contract is invalid.", code="required_tool_contract_invalid", phase="notebook_composition", status_code=422)
+            if any(tool.required for tool in contract.tools):
+                field_types = {"string": "str", "number": "float", "integer": "int", "boolean": "bool", "object": "dict", "array": "list"}
+                for name, kind in contract.state_fields.items():
+                    state_content = re.sub(
+                        rf"(?m)^(    {re.escape(name)}): [^\n#]+",
+                        rf"\1: {field_types[kind]} ", state_content,
+                    )
 
         return [
             CellSpec(
@@ -1297,6 +1418,12 @@ class WorkflowState(MessagesState):
         executable_tool_ids = (
             self._executable_tool_ids(workflow_design) if split_by_contract else set()
         )
+        contract_payload = (workflow_design or {}).get("tool_data_contract") or {}
+        required_specs = {
+            item.get("tool_id"): item for item in contract_payload.get("tools", [])
+            if isinstance(item, dict) and item.get("required") is True
+        } if isinstance(contract_payload, dict) else {}
+        executable_tool_ids.update(required_specs)
         executable_tools: list[Dict[str, Any]] = []
         utility_tools: list[Dict[str, Any]] = []
         for tool in tools:
@@ -1312,9 +1439,12 @@ class WorkflowState(MessagesState):
             executable: bool,
         ) -> tuple[str, NotebookCompositionFeedback]:
             tool_feedback = NotebookCompositionFeedback()
+            intent_context = (workflow_design or {}).get("_generation_intent")
+            intent_kwargs = {"intent_context": intent_context} if intent_context else {}
             tool_code = await self._generate_tool_implementation(
-                tool,
+                {**tool, "required_data_contract": required_specs.get(tool.get("tool_id"))},
                 feedback=tool_feedback,
+                **intent_kwargs,
             )
             if not executable:
                 tool_code = self._as_utility_helper_code(tool_code)
@@ -1335,6 +1465,17 @@ class WorkflowState(MessagesState):
             tool_function_names.append(
                 self._tool_function_name(tool_code, "unknown_tool")
             )
+        id_to_function = {
+            str(tool.get("tool_id")): name
+            for tool, name in zip(executable_tools, tool_function_names)
+            if tool.get("tool_id") and name
+        }
+        required_names = [id_to_function.get(tool_id) for tool_id in required_specs]
+        if required_specs and (None in required_names or len(set(required_names)) != len(required_names)):
+            raise GenerationError(
+                "Required tools do not have distinct generated implementations.",
+                code="required_tool_binding_invalid", phase="notebook_composition", status_code=422,
+            )
         for tool_code, tool_feedback in utility_results:
             self._merge_feedback(feedback, tool_feedback)
             cells.append(CellSpec(cell_type="code", content=tool_code, section="tools"))
@@ -1348,6 +1489,7 @@ class WorkflowState(MessagesState):
 
 TOOLS = [{tools_list}]
 TOOLS_BY_NAME = {{tool.name: tool for tool in TOOLS}}
+TOOLS_BY_ID = {{{', '.join(f'{tool_id!r}: {name}' for tool_id, name in id_to_function.items())}}}
 tool_node = ToolNode(TOOLS, handle_tool_errors=True)"""
             cells.append(
                 CellSpec(cell_type="code", content=registry_code, section="tools")
@@ -1360,6 +1502,7 @@ tool_node = ToolNode(TOOLS, handle_tool_errors=True)"""
         tool: Dict[str, Any],
         *,
         feedback: NotebookCompositionFeedback | None = None,
+        intent_context: str | None = None,
     ) -> str:
         """Generate tool implementation using LLM.
 
@@ -1407,6 +1550,10 @@ Return ONLY the Python function code, nothing else."""
 Purpose: {tool_purpose}
 Category: {tool_category}
 Configuration: {tool_config}
+Intake intent (advisory): {intent_context or "not available"}
+
+Required data contract (if present, use these exact input argument names and output object fields):
+{json.dumps(tool.get("required_data_contract"), sort_keys=True)}
 
 Generate the complete Python function implementation."""
             )
@@ -1605,6 +1752,23 @@ Generate the complete Python function implementation."""
             workflow_design,
             notebook_plan,
         )
+        schema = self._canonical_graph_schema(workflow_design)
+        router_contract = (
+            canonical_router(schema) if architecture_type == "router" and schema else None
+        )
+        canonical_cells: dict[str, CellSpec] = {}
+        if is_chatbot_workflow and router_contract is not None:
+            nodes = [node for node in schema.get("nodes", []) if isinstance(node, dict)]
+            generated = self._create_canonical_router_nodes(
+                schema, router_contract, chatbot=True
+            )
+            generated_names = [router_contract.source] + [
+                str(node.get("name") or "").strip()
+                for node in nodes
+                if str(node.get("name") or "").strip()
+                and str(node.get("name") or "").strip() != router_contract.source
+            ]
+            canonical_cells = dict(zip(generated_names, generated))
         if is_chatbot_workflow:
             nodes = self._with_required_pattern_scaffold_nodes(
                 nodes,
@@ -1632,6 +1796,19 @@ Generate the complete Python function implementation."""
             cells.extend(pattern_cells)
         elif is_chatbot_workflow:
             for node in nodes:
+                name = str(node.get("name") or "").strip()
+                role = str(node.get("role") or "").strip().lower()
+                structural = (
+                    role in {"terminal", "finish", "final", "finalizer", "structural"}
+                    or (not role and name.lower() in {"terminal", "finish"})
+                )
+                if router_contract is not None and (
+                    name == router_contract.source
+                    or structural
+                    or role in {"aggregator", "synthesizer"}
+                ) and name in canonical_cells:
+                    cells.append(canonical_cells[name])
+                    continue
                 cells.append(
                     CellSpec(
                         cell_type="code",
@@ -1640,6 +1817,7 @@ Generate the complete Python function implementation."""
                             workflow_design,
                             reason="Chatbot workflows use deterministic contract nodes for memory, verifier, and revision semantics.",
                             feedback=feedback,
+                            canonical_chatbot_router=router_contract is not None,
                         ),
                         section="nodes",
                     )
@@ -1726,6 +1904,8 @@ Purpose: {node_purpose}
 State Schema:
 {state_info}
 
+Intake intent (advisory): {workflow_design.get("_generation_intent", "not available")}
+
 Generate the complete Python function implementation."""
             )
 
@@ -1776,6 +1956,7 @@ Generate the complete Python function implementation."""
         *,
         reason: str | None = None,
         feedback: NotebookCompositionFeedback | None = None,
+        canonical_chatbot_router: bool = False,
     ) -> str:
         """Generate deterministic fallback node implementation.
 
@@ -1843,7 +2024,11 @@ Generate the complete Python function implementation."""
             '    if not isinstance(last_content, str):',
             '        last_content = ""',
             f'    node_summary = {node_name_literal} + " completed: " + (last_content or {node_purpose_literal})',
-            '    updates["messages"] = messages + [HumanMessage(content=node_summary)]',
+            (
+                '    updates["messages"] = [AIMessage(content=node_summary)]'
+                if canonical_chatbot_router
+                else '    updates["messages"] = messages + [HumanMessage(content=node_summary)]'
+            ),
         ]
         written_state_fields: set[str] = {"messages"}
 
@@ -2111,7 +2296,7 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
     \"\"\"
     {safe_node_purpose}
     \"\"\"
-    from langchain_core.messages import HumanMessage
+    from langchain_core.messages import {"AIMessage" if canonical_chatbot_router else "HumanMessage"}
 {chr(10).join(update_lines)}"""
 
     @staticmethod
@@ -2320,6 +2505,10 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
         model_config = self.model_config
 
         if architecture_type == "router":
+            schema = self._canonical_graph_schema(workflow_design)
+            contract = canonical_router(schema) if schema else None
+            if contract is not None:
+                return self._create_canonical_router_nodes(schema, contract)
             route_specs = self._router_route_specs(nodes, workflow_design)
             routes = [name for name, _ in route_specs]
             fallback_route_spec = (
@@ -2527,6 +2716,152 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
 
         return cells
 
+    def _create_canonical_router_nodes(
+        self,
+        schema: Dict[str, Any],
+        contract: CanonicalRouter,
+        *,
+        chatbot: bool = False,
+    ) -> List[CellSpec]:
+        """Generate the declared decision writer and every canonical node."""
+        source_id = self._safe_node_identifier(contract.source, "router")
+        labels = list(contract.branches)
+        no_match = "__no_matching_route__"
+        while no_match in labels:
+            no_match = "_" + no_match
+        route_literals = ", ".join(repr(label) for label in [*labels, no_match])
+        fallback = repr(contract.fallback)
+        purposes = {
+            str(node.get("name")): str(node.get("purpose") or "")
+            for node in schema.get("nodes", []) if isinstance(node, dict)
+        }
+        route_help = "\n".join(
+            f"- {label}: {purposes.get(target) or target}"
+            for label, target in contract.branches.items()
+        )
+        targets = {
+            label: "__end__" if target in {"END", "__end__"} else target
+            for label, target in contract.branches.items()
+        }
+        return_statement = (
+            "return Command(update=updates, goto=route_targets[selected_route])"
+            if contract.mechanism == "command"
+            else "return updates"
+        )
+        command_import = (
+            "from langgraph.types import Command\n"
+            if contract.mechanism == "command"
+            else ""
+        )
+        chatbot_reset = (
+            '''    if fresh_message:
+        for output_field in ("draft_response", "final_response", "revised_response"):
+            if output_field in state:
+                updates[output_field] = ""
+'''
+            if chatbot
+            else ""
+        )
+        router_code = f'''import hashlib
+import json
+from typing import Literal
+from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.types import Overwrite
+from pydantic import BaseModel, Field
+{command_import}
+class RouteDecision(BaseModel):
+    route: Literal[{route_literals}] = Field(description="Declared route label")
+    reasoning: str = Field(description="Reason for the routing decision")
+
+def {source_id}_node(state: WorkflowState):
+    """Select a fresh route for this request using the canonical branch labels."""
+    valid_routes = {labels!r}
+    fallback = {fallback}
+    messages = state.get("messages") or []
+    latest = next((message for message in reversed(messages) if isinstance(message, HumanMessage)), None)
+    message_id = getattr(latest, "id", None)
+    message_fingerprint = None
+    if isinstance(latest, HumanMessage):
+        try:
+            message_content = json.dumps(latest.content, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            message_content = repr(latest.content)
+        message_fingerprint = hashlib.sha256(message_content.encode("utf-8", errors="surrogatepass")).hexdigest()
+    previous_fingerprint = state.get("last_routed_message_fingerprint")
+    fresh_message = isinstance(latest, HumanMessage) and (
+        not message_id or message_id != state.get("last_routed_message_id")
+        or bool(previous_fingerprint and message_fingerprint != previous_fingerprint)
+    )
+    selected_route = None
+    reasoning = "No routing decision was available."
+    if fresh_message:
+        try:
+            llm = make_llm(temperature=0).with_structured_output(RouteDecision)
+            history = "\\n".join(str(message.content) for message in messages[-5:])
+            decision = llm.invoke([
+                SystemMessage(content=("You are a routing classifier. Choose only a declared "
+                    "route; use the designated fallback for unsupported or unclear requests. "
+                    "If no declared route fits, choose " + {no_match!r} + ". "
+                    "Routes:\\n" + {route_help!r} + "\\nFallback: " + str(fallback))),
+                HumanMessage(content="Recent conversation:\\n" + history +
+                             "\\nLatest user request: " + str(latest.content)),
+            ])
+            selected_route = decision.route
+            reasoning = decision.reasoning
+        except Exception:
+            reasoning = "Router classification was unavailable."
+    if selected_route not in valid_routes:
+        selected_route = fallback
+        reasoning = "No matching route; using the declared safe route."
+    if selected_route is None:
+        raise ValueError("No valid route and no declared fallback or END route.")
+    route_targets = {targets!r}
+    updates = {{"route": selected_route, "route_reasoning": reasoning,
+               "route_history": [selected_route], "results": Overwrite({{}}),
+               "final_output": "", "next_agent": route_targets[selected_route]}}
+{chatbot_reset}\
+    if fresh_message and message_id:
+        updates["last_routed_message_id"] = message_id
+        updates["last_routed_message_fingerprint"] = message_fingerprint
+    {return_statement}'''
+        cells = [CellSpec(cell_type="code", content=router_code, section="nodes")]
+        for node in schema.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            name = str(node.get("name") or "").strip()
+            if not name or name == contract.source:
+                continue
+            role = str(node.get("role") or "").strip().lower()
+            identifier = self._safe_node_identifier(name, "node")
+            if (
+                role in {"terminal", "finish", "final", "finalizer", "structural"}
+                or (not role and name.lower() in {"terminal", "finish"})
+            ):
+                code = f'''def {identifier}_node(state: WorkflowState) -> dict:
+    """Preserve the preceding node's output while ending this graph."""
+    return {{}}'''
+            elif role in {"aggregator", "synthesizer"}:
+                code = f'''def {identifier}_node(state: WorkflowState) -> dict:
+    """Aggregate the declared specialist results."""
+    results = state.get("results") or {{}}
+    if not results:
+        return {{}}
+    return {{"final_output": "\\n\\n".join(str(value) for value in results.values())}}'''
+            else:
+                purpose = str(node.get("purpose") or f"Handle {name} requests")
+                code = f'''from langchain_core.messages import AIMessage, SystemMessage
+
+def {identifier}_node(state: WorkflowState) -> dict:
+    """Execute the declared specialist."""
+    response = make_llm().invoke([
+        SystemMessage(content="You are the " + {name!r} + " specialist.\\n\\nResponsibility:\\n" + {purpose!r}),
+        *(state.get("messages") or []),
+    ])
+    return {{"results": {{{name!r}: response.text}}, "final_output": response.text,
+            "messages": [AIMessage(content={name!r} + " specialist completed the task.")]}}'''
+            cells.append(CellSpec(cell_type="code", content=code, section="nodes"))
+        return cells
+
     def _create_graph_cells(
         self,
         workflow_design: Dict[str, Any],
@@ -2688,6 +3023,8 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
         schema.setdefault(
             "tool_reachability", workflow_design.get("tool_reachability", [])
         )
+        if workflow_design.get("tool_data_contract") is not None:
+            schema.setdefault("tool_data_contract", workflow_design["tool_data_contract"])
         schema.setdefault("domain_terms", workflow_design.get("domain_terms", []))
         schema.setdefault(
             "compiled_graph_variable",
@@ -2753,6 +3090,7 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             or workflow_design.get("architecture_type")
             or ""
         ).strip()
+        router_contract = canonical_router(schema)
         structural_node_definitions = self._canonical_finish_node_definition(
             architecture_type,
             node_names,
@@ -2789,7 +3127,11 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             dedupe_target: bool = False,
         ) -> None:
             spec = _route_spec(source)
-            key = _branch_key(label)
+            key = (
+                str(label)
+                if router_contract is not None and source == router_contract.source
+                else _branch_key(label)
+            )
             target_value = _branch_target(target)
             if dedupe_target and target_value in spec["target_values"]:
                 return
@@ -2808,6 +3150,14 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             branches = conditional_edge.get("branches")
             if not source or not isinstance(branches, dict) or not branches:
                 continue
+            if (
+                router_contract is not None
+                and source == router_contract.source
+                and router_contract.mechanism == "command"
+            ):
+                if any(str(target) in {"END", "__end__"} for target in branches.values()):
+                    route_sources_with_end.add(source)
+                continue
             for label, target in branches.items():
                 _add_route_entry(source, label, target)
 
@@ -2821,6 +3171,14 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
             if isinstance(destinations, str):
                 destinations = [destinations]
             if not source or not destinations:
+                continue
+            if (
+                router_contract is not None
+                and source == router_contract.source
+                and router_contract.mechanism == "command"
+            ):
+                if any(str(target) in {"END", "__end__"} for target in destinations):
+                    route_sources_with_end.add(source)
                 continue
             for destination in destinations:
                 _add_route_entry(
@@ -2855,23 +3213,41 @@ def {safe_node_identifier}_node(state: WorkflowState) -> WorkflowState:
                 f"_route_from_{self._safe_node_identifier(source, 'node')}_{index}"
             )
             path_map = "{" + ", ".join(path_entries) + "}"
-            field_names = spec["field_names"]
+            is_router_source = (
+                router_contract is not None and source == router_contract.source
+            )
+            field_names = ["route"] if is_router_source else spec["field_names"]
             field_tuple = ", ".join(json.dumps(field) for field in field_names)
             if len(field_names) == 1:
                 field_tuple += ","
-            default_key = json.dumps(spec["route_keys"][0])
+            if is_router_source:
+                default_action = (
+                    f"return {json.dumps(router_contract.fallback)}"
+                    if router_contract.fallback is not None
+                    else 'raise ValueError("No valid route and no declared fallback or END route.")'
+                )
+            else:
+                default_action = f"return {json.dumps(spec['route_keys'][0])}"
             route_prelude = (
                 route_prelude_builder(source, schema) if route_prelude_builder else ""
             )
+            if is_router_source:
+                decision_code = '''    value = state.get("route")
+    if isinstance(value, str) and value in path_map:
+        return value
+'''
+            else:
+                decision_code = f'''    for field_name in ({field_tuple}):
+        value = state.get(field_name)
+        if value in path_map:
+            return value
+'''
             route_blocks.append(
                 f"""def {route_name}(state: WorkflowState):
     path_map = {path_map}
 {route_prelude}\
-    for field_name in ({field_tuple}):
-        value = state.get(field_name)
-        if value in path_map:
-            return value
-    return {default_key}
+{decision_code}\
+    {default_action}
 
 workflow.add_conditional_edges({json.dumps(source)}, {route_name}, {path_map})"""
             )
@@ -2888,6 +3264,11 @@ workflow.add_conditional_edges({json.dumps(source)}, {route_name}, {path_map})""
             if (node, "END") not in direct_edge_set
             and (node, "__end__") not in direct_edge_set
             and node not in route_sources_with_end
+            and not (
+                router_contract is not None
+                and router_contract.mechanism == "command"
+                and node == router_contract.source
+            )
         ]
         direct_edge_pairs.extend(
             (node, "END") for node in terminal_nodes_without_explicit_end
@@ -3155,7 +3536,11 @@ graph = workflow.compile(checkpointer=memory)"""
             parts.append(notebook_plan.title)
             parts.extend(notebook_plan.sections)
             parts.extend(notebook_plan.patterns_used)
-        parts.extend(str(value) for value in workflow_design.values() if value)
+        parts.extend(
+            str(value)
+            for key, value in workflow_design.items()
+            if key != "_generation_intent" and value
+        )
         for node in workflow_design.get("nodes", []) or []:
             if isinstance(node, dict):
                 parts.extend(

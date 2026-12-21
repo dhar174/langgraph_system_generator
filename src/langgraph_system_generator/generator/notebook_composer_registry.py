@@ -7,6 +7,7 @@ from functools import lru_cache
 import importlib
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
+from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.operation_router import operation_router_exports
 from langgraph_system_generator.generator.state import (
     CellSpec,
@@ -84,6 +85,7 @@ class NotebookComposerContext:
     dependency_plan: NotebookDependencyPlan
     feedback: NotebookCompositionFeedback
     tool_planning_feedback: ToolPlanningFeedback
+    generation_intent: GenerationIntent | None = None
 
 
 @dataclass

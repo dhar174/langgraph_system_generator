@@ -65,7 +65,9 @@ from langgraph_system_generator.utils.generation_options import (
 )
 from langgraph_system_generator.utils.llm_endpoint_security import authorize_endpoint
 from langgraph_system_generator.utils.logging_utils import configure_logging_from_env
-from langgraph_system_generator.utils.model_compatibility import resolve_live_model
+from langgraph_system_generator.utils.model_compatibility import (
+    MAX_REQUEST_OUTPUT_TOKENS, OPENAI_MODEL_PROFILES, resolve_live_model, validate_generation_options,
+)
 from langgraph_system_generator.utils.optional_deps import OptionalDependencyError
 
 logger = logging.getLogger(__name__)
@@ -733,6 +735,14 @@ def _validate_advanced_options(
                 default_model=settings.default_model,
                 provider_id=binding.provider_id,
             )
+        validate_generation_options(
+            normalized_model or resolve_live_model(
+                None, default_model=settings.default_model, provider_id=binding.provider_id
+            ),
+            provider_id=binding.provider_id,
+            reasoning_effort=request.reasoning_effort, max_tokens=request.max_tokens, limit_legacy=True,
+        )
+        if request.mode == "live":
             binding.credential()
         if normalized_custom_endpoint:
             normalized_custom_endpoint = binding.base_url
@@ -865,8 +875,11 @@ class GenerationRequest(BaseModel):
     max_tokens: int | None = Field(
         default=None,
         ge=1,
-        le=32768,
-        description="Maximum tokens for LLM response. Controls output length and must not exceed the model's context window (capped at 32768 here).",
+        le=MAX_REQUEST_OUTPUT_TOKENS,
+        description="Optional per-response output limit; includes reasoning tokens. The model/provider limit is validated separately.",
+    )
+    reasoning_effort: str | None = Field(
+        default=None, description="Optional effort for recognized first-party models."
     )
     agent_type: str | None = Field(
         default=None,
@@ -928,6 +941,25 @@ async def root():
     return HTMLResponse(
         content="<h1>LangGraph System Generator API</h1><p>Web interface not found. Use POST /generate to create systems.</p>"
     )
+
+
+@app.get("/model-capabilities")
+async def model_capabilities() -> dict[str, Any]:
+    """Return nonsecret first-party profiles and the effective server default."""
+    default = resolve_live_model(None, default_model=settings.default_model, provider_id="openai")
+    return {
+        "default_model": default,
+        "models": [
+            {
+                "id": model,
+                "label": profile.label,
+                "reasoning_efforts": profile.reasoning_efforts,
+                "default_reasoning_effort": profile.default_reasoning_effort,
+                "max_output_tokens": profile.max_output_tokens,
+            }
+            for model, profile in OPENAI_MODEL_PROFILES.items()
+        ],
+    }
 
 
 @app.get("/health")
@@ -1167,6 +1199,7 @@ async def generate_notebook(
                     model=normalized_request.model,
                     temperature=request.temperature,
                     max_tokens=request.max_tokens,
+                    reasoning_effort=request.reasoning_effort,
                     agent_type=normalized_request.agent_type,
                     custom_endpoint=normalized_request.custom_endpoint,
                     endpoint_policy="hosted",
@@ -1437,6 +1470,7 @@ async def _run_generation_with_progress(
                 model=request.model,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
+                reasoning_effort=request.reasoning_effort,
                 agent_type=request.agent_type,
                 custom_endpoint=request.custom_endpoint,
                 endpoint_policy="hosted",

@@ -156,10 +156,26 @@ def build_tool_contract_summary(
     tools_plan: Iterable[Any] | None,
     graph_exports: Any | None = None,
     qa_reports: Iterable[QAReport | dict[str, Any]] | None = None,
+    *,
+    candidate_sha256: str | None = None,
+    required_contract: Any | None = None,
 ) -> dict[str, Any]:
     """Summarize planned tools and their honest execution contract."""
 
     planned_tools = [_tool_payload(tool) for tool in (tools_plan or [])]
+    reports = [serialize_qa_report(report) for report in (qa_reports or [])]
+    exports = graph_exports.model_dump(by_alias=True) if hasattr(graph_exports, "model_dump") else (graph_exports or {})
+    schema = exports.get("schema", {}) if isinstance(exports, dict) else {}
+    contract = required_contract if required_contract is not None else (schema.get("tool_data_contract") if isinstance(schema, dict) else None)
+    required_specs = {
+        item.get("tool_id"): item for item in (contract.get("tools", []) if isinstance(contract, dict) else [])
+        if isinstance(item, dict) and item.get("required") is True and item.get("tool_id")
+    }
+    required_ids = set(required_specs)
+    candidate_reports = [report for report in reports
+                         if report.get("rule_id") == "required_tool_data_contract"
+                         and candidate_sha256 and (report.get("evidence") or {}).get("candidate_id") == candidate_sha256]
+    required_report = candidate_reports[-1] if candidate_reports else None
     reachability = _tool_reachability_entries(graph_exports)
     reachability_by_id = {
         str(
@@ -205,8 +221,19 @@ def build_tool_contract_summary(
             "node": reachability_entry.get("node"),
             "rationale": reachability_entry.get("rationale") or "",
         }
+        if tool_id in required_ids:
+            verified = bool(required_report and required_report.get("passed") and tool_id in (required_report.get("evidence") or {}).get("required_tool_ids", [])
+                            and execution_path == required_specs[tool_id].get("execution_path")
+                            and summary_entry["node"] == required_specs[tool_id].get("node"))
+            summary_entry["required"] = True
+            summary_entry["validation"] = "static_verified" if verified else ("blocked" if required_report and not required_report.get("passed") else "unverified")
         if status == "unsupported":
             unsupported_tools.append(summary_entry)
+        elif tool_id in required_ids:
+            if summary_entry["validation"] == "static_verified":
+                executable_tools.append(summary_entry)
+            else:
+                unclassified_tools.append(summary_entry)
         elif execution_path in executable_paths:
             executable_tools.append(summary_entry)
         elif execution_path in utility_paths:
@@ -233,15 +260,27 @@ def build_tool_contract_summary(
             "node": reachability_entry.get("node"),
             "rationale": reachability_entry.get("rationale") or "",
         }
-        if execution_path in executable_paths:
-            executable_tools.append(summary_entry)
-        elif execution_path in utility_paths:
-            utility_helpers.append(summary_entry)
-        else:
-            summary_entry["status"] = "unrecognized_execution_path"
-            unclassified_tools.append(summary_entry)
+        if tool_id in required_ids:
+            summary_entry["required"] = True
+            summary_entry["validation"] = "unverified"
+        summary_entry["status"] = "missing_planned_tool"
+        unclassified_tools.append(summary_entry)
+        summarized_ids.add(tool_id)
 
-    qa_evidence = _tool_contract_qa_evidence(qa_reports or [])
+    for tool_id in sorted(required_ids - summarized_ids):
+        unclassified_tools.append({
+            "tool_id": tool_id, "name": tool_id, "status": "missing_planned_tool",
+            "execution_path": None, "node": None, "rationale": "",
+            "required": True, "validation": "unverified",
+        })
+
+    qa_evidence = _tool_contract_qa_evidence(reports)
+    if required_ids:
+        qa_evidence["required_tool_validation"] = {
+            "candidate_id": candidate_sha256,
+            "status": "passed" if required_report and required_report.get("passed") else ("failed" if required_report else "not_run"),
+            "scope": "static_structure",
+        }
     return {
         "version": 1,
         "counts": {

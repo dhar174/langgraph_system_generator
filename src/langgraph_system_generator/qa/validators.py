@@ -23,6 +23,7 @@ from typing import (
 import nbformat
 from nbformat import NotebookNode
 
+from langgraph_system_generator.generator.canonical_router import canonical_router
 from langgraph_system_generator.generator.state import QAReport
 
 _BUILTIN_NAMES = set(dir(builtins))
@@ -1169,9 +1170,18 @@ class CanonicalGraphContractRule(QAValidationRule):
         if not schema:
             return None
 
-        actual = self._actual_graph_contract(tree)
+        router_source = None
+        if schema.get("composition_strategy") != "operation_router":
+            try:
+                router = canonical_router(schema)
+            except ValueError:
+                router = None
+            if router is not None:
+                router_source = router.source
+        actual = self._actual_graph_contract(tree, router_source=router_source)
         expected = self._expected_graph_contract(schema)
         issues: list[dict[str, object]] = []
+        issues.extend(self._router_decision_issues(schema, tree, actual))
 
         missing_nodes = sorted(expected["nodes"] - actual["nodes"])
         extra_nodes = sorted(actual["nodes"] - expected["nodes"])
@@ -1293,13 +1303,23 @@ class CanonicalGraphContractRule(QAValidationRule):
                 return value
         return None
 
-    def _actual_graph_contract(self, tree: ast.Module) -> dict[str, object]:
+    def _actual_graph_contract(
+        self, tree: ast.Module, *, router_source: str | None = None
+    ) -> dict[str, object]:
         dict_assignments: dict[str, ast.Dict] = {}
         nodes: set[str] = set()
         direct_edges: set[tuple[str, str]] = set()
         route_entries: set[tuple[str, str, str]] = set()
         route_destinations: set[tuple[str, str]] = set()
         compiled_variables: set[str] = set()
+        node_handlers: dict[str, str] = {}
+        conditional_sources: set[str] = set()
+        command_sources: set[str] = set()
+        functions = {
+            node.name: node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
@@ -1307,7 +1327,9 @@ class CanonicalGraphContractRule(QAValidationRule):
                     for name in _target_names(target):
                         dict_assignments[name] = node.value
 
-        def _path_map_entries(path_map: ast.AST | None) -> list[tuple[str, str]]:
+        def _path_map_entries(
+            path_map: ast.AST | None, source: str
+        ) -> list[tuple[str, str]]:
             if isinstance(path_map, ast.Name):
                 path_map = dict_assignments.get(path_map.id)
             if not isinstance(path_map, ast.Dict):
@@ -1319,7 +1341,7 @@ class CanonicalGraphContractRule(QAValidationRule):
                 if label and target:
                     entries.append(
                         (
-                            self._normalize_branch_label(label),
+                            label if source == router_source else self._normalize_branch_label(label),
                             self._normalize_boundary(target),
                         )
                     )
@@ -1339,6 +1361,8 @@ class CanonicalGraphContractRule(QAValidationRule):
                 node_id = _literal_string(node.args[0])
                 if node_id:
                     nodes.add(node_id)
+                    if len(node.args) > 1:
+                        node_handlers[node_id] = _call_name(node.args[1])
             elif call_name.endswith(".add_edge") and len(node.args) >= 2:
                 source = _literal_string(node.args[0]) or _call_name(node.args[0])
                 target = _literal_string(node.args[1]) or _call_name(node.args[1])
@@ -1364,7 +1388,38 @@ class CanonicalGraphContractRule(QAValidationRule):
                     else ""
                 )
                 source = self._normalize_boundary(source)
-                for label, target in _path_map_entries(path_map):
+                conditional_sources.add(source)
+                for label, target in _path_map_entries(path_map, source):
+                    route_entries.add((source, label, target))
+                    route_destinations.add((source, target))
+
+        # A node-returned Command is executable routing, unlike add_node's
+        # visualization-only destinations metadata. Resolve literal route maps
+        # used as Command(goto=route_targets[selected_route]).
+        for source, handler in node_handlers.items():
+            function = functions.get(handler)
+            if function is None:
+                continue
+            for returned in ast.walk(function):
+                if not isinstance(returned, ast.Return) or not isinstance(returned.value, ast.Call):
+                    continue
+                call = returned.value
+                if _call_name(call.func) != "Command":
+                    continue
+                goto = _keyword_value(call, "goto")
+                if not isinstance(goto, ast.Subscript) or not isinstance(goto.value, ast.Name):
+                    continue
+                path_map = next(
+                    (assignment.value for assignment in ast.walk(function)
+                     if isinstance(assignment, ast.Assign)
+                     and any(goto.value.id in _target_names(target) for target in assignment.targets)
+                     and isinstance(assignment.value, ast.Dict)),
+                    None,
+                )
+                entries = _path_map_entries(path_map, source)
+                if entries:
+                    command_sources.add(source)
+                for label, target in entries:
                     route_entries.add((source, label, target))
                     route_destinations.add((source, target))
 
@@ -1374,9 +1429,104 @@ class CanonicalGraphContractRule(QAValidationRule):
             "route_entries": route_entries,
             "route_destinations": route_destinations,
             "compiled_variables": compiled_variables,
+            "conditional_sources": conditional_sources,
+            "command_sources": command_sources,
         }
 
+    def _router_decision_issues(
+        self, schema: dict[str, object], tree: ast.Module, actual: dict[str, object]
+    ) -> list[dict[str, object]]:
+        """Detect missing router writers and stale or arbitrary branch selection."""
+        if schema.get("composition_strategy") == "operation_router":
+            return []
+        try:
+            contract = canonical_router(schema)
+        except ValueError as exc:
+            return [{"code": "invalid_router_contract", "message": str(exc)}]
+        if contract is None:
+            return []
+
+        functions = {
+            node.name: node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        handler = None
+        route_handler = None
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not call.args:
+                continue
+            if _literal_string(call.args[0]) != contract.source:
+                continue
+            name = _call_name(call.func)
+            if name.endswith(".add_node") and len(call.args) > 1:
+                handler = functions.get(_call_name(call.args[1]))
+            elif name.endswith(".add_conditional_edges") and len(call.args) > 1:
+                route_handler = functions.get(_call_name(call.args[1]))
+
+        issues: list[dict[str, object]] = []
+        returned_names: set[str] = set()
+        direct_writer = False
+        if handler is not None:
+            for node in ast.walk(handler):
+                if not isinstance(node, ast.Return) or node.value is None:
+                    continue
+                value = node.value
+                if isinstance(value, ast.Call) and _call_name(value.func) == "Command":
+                    value = _keyword_value(value, "update")
+                if isinstance(value, ast.Name):
+                    returned_names.add(value.id)
+                elif isinstance(value, ast.Dict) and "route" in _dict_string_keys(value):
+                    direct_writer = True
+            for node in ast.walk(handler):
+                if not isinstance(node, ast.Assign):
+                    continue
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in returned_names:
+                        direct_writer |= "route" in _dict_string_keys(node.value)
+                    elif (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in returned_names
+                        and _literal_string(target.slice) == "route"
+                    ):
+                        direct_writer = True
+        if not direct_writer:
+            issues.append({"code": "missing_router_decision_writer", "node": contract.source})
+
+        expected_sources = actual["command_sources"] if contract.mechanism == "command" else actual["conditional_sources"]
+        other_sources = actual["conditional_sources"] if contract.mechanism == "command" else actual["command_sources"]
+        if contract.source not in expected_sources or contract.source in other_sources:
+            issues.append({"code": "router_mechanism_mismatch", "node": contract.source})
+        if contract.mechanism == "conditional_edge" and route_handler is not None:
+            reads: set[str] = set()
+            for node in ast.walk(route_handler):
+                if isinstance(node, ast.Call) and _call_name(node.func) == "state.get" and node.args:
+                    value = _literal_string(node.args[0])
+                    if value:
+                        reads.add(value)
+                elif isinstance(node, ast.Subscript) and _call_name(node.value) == "state":
+                    value = _literal_string(node.slice)
+                    if value:
+                        reads.add(value)
+            if "route" not in reads or "next_agent" in reads:
+                issues.append({"code": "invalid_router_decision_reader", "node": contract.source})
+            last = route_handler.body[-1] if route_handler.body else None
+            if isinstance(last, ast.Return) and last.value is not None:
+                fallback = _literal_string(last.value)
+                if fallback is not None and fallback != contract.fallback:
+                    issues.append({"code": "invalid_router_fallback", "node": contract.source})
+        return issues
+
     def _expected_graph_contract(self, schema: dict[str, object]) -> dict[str, object]:
+        router_source = None
+        if schema.get("composition_strategy") != "operation_router":
+            try:
+                router = canonical_router(schema)
+            except ValueError:
+                router = None
+            if router is not None:
+                router_source = router.source
         nodes = {
             str(node.get("name") or "").strip()
             for node in schema.get("nodes", []) or []
@@ -1427,7 +1577,7 @@ class CanonicalGraphContractRule(QAValidationRule):
                 conditional_routes.add(
                     (
                         source,
-                        self._normalize_branch_label(label),
+                        str(label) if source == router_source else self._normalize_branch_label(label),
                         self._normalize_boundary(target),
                     )
                 )

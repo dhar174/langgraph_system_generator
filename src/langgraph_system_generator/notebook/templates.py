@@ -8,8 +8,8 @@ from typing import Iterable, List, Sequence
 from langgraph_system_generator.generator.state import CellSpec
 from langgraph_system_generator.utils.model_compatibility import (
     DEFAULT_MODEL,
-    LUNA_MODEL,
     OPENAI_BASE_URL,
+    OPENAI_MODEL_PROFILES,
 )
 
 _DEFAULT_PACKAGES = (
@@ -77,6 +77,33 @@ def installation_and_imports(
     ]
 
 
+def runtime_model_options_source() -> str:
+    """Render standalone model and reasoning settings for notebook config cells."""
+    profiles = {
+        model: (profile.reasoning_efforts, profile.default_reasoning_effort)
+        for model, profile in OPENAI_MODEL_PROFILES.items()
+    }
+    return dedent(f'''
+        MODEL = os.getenv("LNF_NOTEBOOK_MODEL") or MODEL
+        REASONING_EFFORT = os.getenv("LNF_NOTEBOOK_REASONING_EFFORT") or None
+        _OPENAI_REASONING_PROFILES = {profiles!r}
+
+        def _runtime_model_options(model, *, first_party, reasoning_effort, temperature):
+            if reasoning_effort is None and model == MODEL:
+                reasoning_effort = REASONING_EFFORT
+            profile = _OPENAI_REASONING_PROFILES.get(model) if first_party else None
+            if reasoning_effort is not None and (profile is None or reasoning_effort not in profile[0]):
+                raise ValueError("The runtime reasoning effort is unsupported for this model and endpoint.")
+            if profile is None:
+                return {{"model": model, "temperature": temperature}}
+            kwargs = dict(model=model, use_responses_api=True, output_version="responses/v1")
+            effort = profile[1] if reasoning_effort is None else reasoning_effort
+            if effort is not None:
+                kwargs["reasoning"] = {{"effort": effort}}
+            return kwargs
+        ''').strip()
+
+
 def configuration_cell(model: str = DEFAULT_MODEL) -> List[CellSpec]:
     """Return configuration cells with API key handling."""
     config_code = dedent(f"""
@@ -93,19 +120,21 @@ def configuration_cell(model: str = DEFAULT_MODEL) -> List[CellSpec]:
         MODEL = os.getenv("MODEL", {repr(model)})
         API_BASE = os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL")
 
-        def make_llm(*, model: str = MODEL, temperature: float = 0.0):
+        __LNF_RUNTIME_MODEL_OPTIONS__
+
+        def make_llm(
+            *, model: str = MODEL, temperature: float = 0.0,
+            reasoning_effort: str | None = None,
+        ):
             '''Create a ChatOpenAI client with model-specific API settings.'''
-            kwargs = {{"model": model}}
+            kwargs = _runtime_model_options(
+                model,
+                first_party=API_BASE in (None, "", {OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}),
+                reasoning_effort=reasoning_effort,
+                temperature=temperature,
+            )
             if API_BASE:
                 kwargs["base_url"] = API_BASE
-            if model == {LUNA_MODEL!r} and API_BASE in (None, "", {OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}):
-                kwargs.update(
-                    use_responses_api=True,
-                    reasoning={{"effort": "low"}},
-                    output_version="responses/v1",
-                )
-            else:
-                kwargs["temperature"] = temperature
             return ChatOpenAI(**kwargs)
         
         if not os.environ.get("OPENAI_API_KEY"):
@@ -125,7 +154,7 @@ def configuration_cell(model: str = DEFAULT_MODEL) -> List[CellSpec]:
         
         print(f"Using model: {{MODEL}}")
         print(f"Working directory: {{WORKDIR}}")
-        """).strip()
+        """).strip().replace("__LNF_RUNTIME_MODEL_OPTIONS__", runtime_model_options_source())
 
     return [
         CellSpec(

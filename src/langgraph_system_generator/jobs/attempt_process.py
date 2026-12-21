@@ -66,6 +66,7 @@ async def generate(payload: dict, send) -> None:
         formats=list(job.request.formats) if job.request.formats is not None else None,
         temperature=job.request.temperature,
         max_tokens=job.request.max_tokens,
+        reasoning_effort=job.request.reasoning_effort,
         requirements_messages=[
             {"role": turn.role, "content": turn.content}
             for turn in job.request.messages

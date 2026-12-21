@@ -40,6 +40,7 @@ class ModelConfig(BaseModel):
         default=None,
         description="Maximum tokens for LLM response",
     )
+    reasoning_effort: Optional[str] = Field(default=None, description="Generation reasoning effort override")
     summary_model: Optional[str] = Field(
         default=None,
         description=(
@@ -72,6 +73,7 @@ class GenerationConfig(BaseModel):
         ge=1,
         description="Optional max_tokens override",
     )
+    reasoning_effort: Optional[str] = Field(default=None, description="Optional generation reasoning effort override")
     endpoint_policy: Literal["local", "hosted"] = "local"
     api_base: Optional[str] = Field(
         default=None,
@@ -92,6 +94,7 @@ class GenerationConfig(BaseModel):
             api_base=self.api_base,
             endpoint_policy=self.endpoint_policy,
             max_tokens=self.max_tokens,
+            reasoning_effort=self.reasoning_effort,
         )
 
 

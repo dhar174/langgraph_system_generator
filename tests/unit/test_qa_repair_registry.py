@@ -137,6 +137,7 @@ def test_default_registry_contains_builtin_validators_and_repairs():
         "canonical_graph_contract",
         "state_reducer_semantics",
         "tool_reachability",
+        "required_tool_data_contract",
         "chatbot_notebook_contract",
         "domain_architecture_alignment",
         "generated_llm_config",

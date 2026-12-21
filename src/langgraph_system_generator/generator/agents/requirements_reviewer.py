@@ -16,7 +16,7 @@ from langgraph_system_generator.generator.agents._llm import (
     build_chat_llm,
     llm_transport_scope,
 )
-from langgraph_system_generator.generator.utils import get_message_text
+from langgraph_system_generator.generator.utils import OutputLimitError, get_message_text
 from langgraph_system_generator.qa.specialist_models import (
     MAX_INPUT_CHARS,
     MAX_OUTPUT_TOKENS,
@@ -141,7 +141,7 @@ class RequirementsDomainReviewer:
             raise
         except asyncio.TimeoutError:
             return result("unavailable", "timeout")
-        except LengthFinishReasonError:
+        except (LengthFinishReasonError, OutputLimitError):
             return result("incomplete", "output_limit")
         except (NotImplementedError, TypeError):
             return result("unavailable", "unsupported_response")

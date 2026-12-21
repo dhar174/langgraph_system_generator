@@ -116,6 +116,12 @@ Important patterns:
 - `constraints` and `docs_context` are accumulated lists with bounded,
   latest-unique reducers.
 - `requirements_feedback` is advisory metadata from intake. It should surface fallback/gap/conflict guidance without replacing `constraints` as the downstream source of truth.
+- `generation_intent` is an optional, bounded, versioned intake-owned sidecar.
+  It separates the notebook deliverable from the application's runtime objective,
+  retains per-fact status and source, and distinguishes runtime credential needs
+  from generation-provider settings. Selection reads it before context-pack
+  creation; later stages read it without rewriting it. Published projections
+  omit free-text fact values. See `docs/generation-intent.md`.
 - `requirements_messages` is optional multi-turn intake context. When present,
   `RequirementsAnalyst.analyze_dialog(...)` should refine constraints across
   turns while keeping legacy single-prompt generation compatible.

@@ -12,7 +12,7 @@ from langgraph_system_generator.patterns.utils import (
 )
 from langgraph_system_generator.utils.config import ModelConfig
 from langgraph_system_generator.utils.model_compatibility import (
-    DEFAULT_MODEL,
+    OPENAI_MODEL_PROFILES,
     chat_openai_compatibility_kwargs,
 )
 
@@ -97,7 +97,7 @@ class WorkflowState(TypedDict, total=False):
             use_notebook_helper=use_notebook_helper,
         )
         summary_model = config.summary_model or (
-            (DEFAULT_MODEL if config.model == DEFAULT_MODEL else "gpt-4o-mini")
+            (config.model if config.model in OPENAI_MODEL_PROFILES else "gpt-4o-mini")
             if config.api_base is None
             else config.model
         )

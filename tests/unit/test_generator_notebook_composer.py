@@ -20,6 +20,8 @@ from langgraph_system_generator.generator.notebook_composer_registry import (
 )
 from langgraph_system_generator.generator.state import (
     CellSpec,
+    NotebookCompositionFeedback,
+    NotebookDependencyPlan,
     NotebookPlan,
     ToolPlanningFeedback,
 )
@@ -161,6 +163,57 @@ class InvalidPythonLLM(DummyLLM):
             "    18th_century_markers = ['thee']\n"
             "    return {'messages': state.get('messages', [])}"
         )
+
+
+@pytest.mark.parametrize(
+    ("model", "runtime_model", "runtime_effort", "expected_reasoning"),
+    [
+        ("gpt-6.3-astra", None, None, None),
+        ("gpt-6-luna", None, None, {"effort": "low"}),
+        ("gpt-6.3-astra", "gpt-6.1-terra", "none", {"effort": "none"}),
+    ],
+)
+def test_generation_controls_do_not_leak_into_notebook_runtime(
+    monkeypatch, model, runtime_model, runtime_effort, expected_reasoning
+):
+    import langchain_openai
+
+    captured = []
+    monkeypatch.setattr(composer_module, "build_chat_llm", lambda **kwargs: captured.append(kwargs["model_config"]) or DummyLLM())
+    config = ModelConfig(model=model, reasoning_effort="high", max_tokens=120000)
+    composer = composer_module.NotebookComposer(model_config=config)
+    assert captured[0].reasoning_effort == "high" and captured[0].max_tokens == 120000
+    cells = composer._create_config_cells(
+        NotebookDependencyPlan(), NotebookCompositionFeedback(resolved_max_iterations=5)
+    )
+    code = next(cell.content for cell in cells if cell.cell_type == "code")
+    assert "MAX_TOKENS = None" in code
+    received = {}
+
+    class RuntimeLLM:
+        def __init__(self, **kwargs):
+            received.update(kwargs)
+
+    monkeypatch.setattr(langchain_openai, "ChatOpenAI", RuntimeLLM)
+    for name, value in {
+        "LNF_NOTEBOOK_MODEL": runtime_model,
+        "LNF_NOTEBOOK_REASONING_EFFORT": runtime_effort,
+    }.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    namespace = {}
+    exec(compile(code, "<generated-config>", "exec"), namespace)
+    namespace["make_llm"]()
+    assert received["model"] == (runtime_model or model)
+    assert received["use_responses_api"] is True
+    assert received.get("reasoning") == expected_reasoning
+    assert "temperature" not in received and "max_tokens" not in received
+    received.clear()
+    namespace["make_llm"](model="gpt-4o-mini", temperature=0)
+    assert received["model"] == "gpt-4o-mini" and received["temperature"] == 0
+    assert "reasoning" not in received and "use_responses_api" not in received
 
 
 def test_notebook_composer_registry_includes_builtin_architectures():
@@ -2624,7 +2677,8 @@ async def test_pattern_nodes_use_request_scoped_model_config(
         'API_BASE = os.environ.get("LNF_NOTEBOOK_API_BASE", "")' in cell.content
         for cell in config_code_cells
     )
-    assert any("MAX_TOKENS = 2048" in cell.content for cell in config_code_cells)
+    assert any("MAX_TOKENS = None" in cell.content for cell in config_code_cells)
+    assert not any("max_tokens=2048" in cell.content for cell in node_cells)
     assert any("def make_llm(" in cell.content for cell in config_code_cells)
     assert any("use_responses_api=True" in cell.content for cell in config_code_cells)
     assert any("API_BASE in (" in cell.content for cell in config_code_cells)

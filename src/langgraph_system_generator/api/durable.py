@@ -34,7 +34,12 @@ from langgraph_system_generator.jobs.protocols import JobStore
 from langgraph_system_generator.jobs.providers import resolve_provider
 from langgraph_system_generator.jobs.registry import select_job_store
 from langgraph_system_generator.utils.config import settings
+from langgraph_system_generator.utils.error_handling import GenerationError
 from langgraph_system_generator.utils.llm_endpoint_security import authorize_endpoint
+from langgraph_system_generator.utils.model_compatibility import (
+    resolve_live_model,
+    validate_generation_options,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +163,9 @@ def envelope(request: Any, prompt: str) -> GenerationRequestEnvelope:
         result = GenerationRequestEnvelope(
             prompt=prompt,
             mode=request.mode,
-            model=request.model or settings.default_model,
+            model=request.model or resolve_live_model(
+                None, default_model=settings.default_model, provider_id=binding.provider_id
+            ),
             architecture=request.agent_type,
             provider_ref=refs[0],
             generator_version=__version__,
@@ -169,13 +176,20 @@ def envelope(request: Any, prompt: str) -> GenerationRequestEnvelope:
             ),
             temperature=request.temperature,
             max_tokens=request.max_tokens,
+            reasoning_effort=request.reasoning_effort,
             messages=tuple(
                 RequirementsTurn(role=turn.role, content=turn.content)
                 for turn in request.messages or ()
             ),
         )
-        resolve_provider(result)  # current endpoint binding, without reading model keys
+        provider = resolve_provider(result)  # no credential lookup
+        validate_generation_options(
+            result.model, provider_id=provider.provider_id,
+            reasoning_effort=result.reasoning_effort, max_tokens=result.max_tokens, limit_legacy=True,
+        )
         return result
+    except GenerationError as exc:
+        raise JobError(exc.code, exc.status_code) from None
     except JobError:
         raise
     except ValidationError:

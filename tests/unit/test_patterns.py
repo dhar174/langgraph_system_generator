@@ -938,7 +938,8 @@ class TestDeepAgentsPattern:
             ["researcher"], model_config={"model": "gpt-5-mini"}
         )
 
-        assert 'configured_model in {"gpt-6-luna", "openai:gpt-6-luna"}' in code
+        assert 'openai_model = configured_model.removeprefix("openai:")' in code
+        assert "'gpt-6-luna'" in code and "'gpt-6.2-sol'" in code
         assert 'os.environ.get("OPENAI_API_BASE")' in code
         assert 'os.environ.get("OPENAI_BASE_URL")' in code
         assert "model_kwargs.update(" in code

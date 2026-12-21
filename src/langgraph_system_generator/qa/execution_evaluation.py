@@ -60,11 +60,14 @@ def mutate(notebook: Any, mutation: str) -> None:
                 '\nraise RuntimeError("mutation: graph construction failure")'
             )
             return
-        if mutation == "wrong-route" and '"route": decision.route' in source:
-            cell.source = source.replace(
-                '"route": decision.route', '"route": "technical"', 1
-            )
-            return
+        if mutation == "wrong-route":
+            for decision, forced_route in (
+                ("selected_route = decision.route", 'selected_route = "technical"'),
+                ('"route": decision.route', '"route": "technical"'),
+            ):
+                if decision in source:
+                    cell.source = source.replace(decision, forced_route, 1)
+                    return
         if (
             mutation == "unreachable-tool"
             and "tools_node = ToolNode(TOOLS, handle_tool_errors=True)" in source

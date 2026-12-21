@@ -18,6 +18,9 @@ from time import perf_counter
 from typing import Any, Dict, List, Literal, TypedDict
 
 import langgraph_system_generator.constants as constants_module
+from langgraph_system_generator.generator.intent import (
+    normalize_generation_intent, project_context_pack, project_generation_intent,
+)
 from langgraph_system_generator.generator.state import (
     ArchitectureFeedback,
     build_constraint_type_registry,
@@ -84,7 +87,9 @@ from langgraph_system_generator.utils.logging_utils import (
     configure_logging,
     LOG_LEVEL_CHOICES,
 )
-from langgraph_system_generator.utils.model_compatibility import resolve_live_model
+from langgraph_system_generator.utils.model_compatibility import (
+    resolve_live_model, validate_generation_options,
+)
 from langgraph_system_generator.utils.optional_deps import (
     OptionalDependencyError,
     require_optional_module,
@@ -126,10 +131,12 @@ def _build_cli_context_pack(
     *,
     architecture_type: str | None = None,
     generation_mode: GenerationMode = "stub",
+    generation_intent=None,
 ) -> GenerationContextPack:
     """Build the CLI/API generation context pack for shortcut paths."""
 
     return GenerationContextPack(
+        generation_intent=generation_intent,
         request={
             "prompt_excerpt": prompt[:500],
             "generation_mode": generation_mode,
@@ -1459,7 +1466,9 @@ def _build_stub_result(
             )
         )
 
+    intent = normalize_generation_intent(prompt, requirements_messages, requested_architecture=normalized_agent_type if normalized_agent_type in SUPPORTED_AGENT_TYPES else None)
     return {
+        "generation_intent": intent,
         "constraints": constraints,
         "requirements_feedback": RequirementsFeedback(
             fallback_used=False,
@@ -1528,6 +1537,7 @@ def _build_stub_result(
             prompt,
             architecture_type=architecture_type,
             generation_mode="stub",
+            generation_intent=intent,
         ),
         "notebook_plan": plan,
         "architecture_type": plan.architecture_type,
@@ -1556,6 +1566,7 @@ async def generate_artifacts(
     model: str | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
     agent_type: str | None = None,
     custom_endpoint: str | None = None,
     endpoint_policy: EndpointPolicy = "local",
@@ -1576,6 +1587,7 @@ async def generate_artifacts(
         model: LLM model to use (optional, uses default if not specified)
         temperature: Temperature for LLM sampling (0.0-2.0, optional)
         max_tokens: Maximum tokens for LLM response (optional)
+        reasoning_effort: Optional reasoning effort for recognized OpenAI models
         agent_type: Type of agent architecture (optional, auto-detected if not specified)
         custom_endpoint: Custom API endpoint URL (optional)
         requirements_messages: Optional dialog turns for iterative requirements refinement.
@@ -1596,6 +1608,14 @@ async def generate_artifacts(
         resolved_model = resolve_live_model(
             model, default_model=settings.default_model, provider_id=binding.provider_id
         )
+    validate_generation_options(
+        resolved_model or resolve_live_model(
+            None, default_model=settings.default_model, provider_id=binding.provider_id
+        ),
+        provider_id=binding.provider_id,
+        reasoning_effort=reasoning_effort, max_tokens=max_tokens,
+    )
+    if mode == "live":
         binding.credential()
 
     require_optional_module(
@@ -1616,6 +1636,7 @@ async def generate_artifacts(
         model=resolved_model,
         temperature=temperature,
         max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
         api_base=binding.base_url if custom_endpoint else None,
         endpoint_policy=binding.policy,
         agent_type=agent_type,
@@ -1777,6 +1798,11 @@ async def generate_artifacts(
             generation_mode=mode,
         ).model_dump()
     )
+    generation_context_pack = project_context_pack(generation_context_pack)
+    intent_projection = project_generation_intent(serialized.get("generation_intent"))
+    # The public result, like the manifest, contains only the safe projection.
+    serialized["generation_intent"] = intent_projection
+    serialized["generation_context_pack"] = generation_context_pack
     notebook_composition_feedback = (
         serialized.get("notebook_composition_feedback") or {}
     )
@@ -1813,6 +1839,8 @@ async def generate_artifacts(
         serialized.get("tools_plan") or [],
         graph_exports,
         serialized_qa_reports,
+        candidate_sha256=outcome_arguments["candidate_sha256"],
+        required_contract=(serialized.get("workflow_design") or {}).get("tool_data_contract"),
     )
 
     manifest: Dict[str, Any] = {
@@ -1823,6 +1851,7 @@ async def generate_artifacts(
         "cell_count_source": "no_notebook",
         "generated_cell_spec_count": len(serialized.get("generated_cells", []) or []),
         "plan_title": plan_title,
+        "generation_intent": intent_projection,
         "requirements_feedback": requirements_feedback,
         "architecture_feedback": architecture_feedback,
         "graph_design_feedback": graph_design_feedback,
@@ -1858,6 +1887,8 @@ async def generate_artifacts(
         manifest["temperature"] = temperature
     if max_tokens is not None:
         manifest["max_tokens"] = max_tokens
+    if reasoning_effort is not None:
+        manifest["reasoning_effort"] = reasoning_effort
     if agent_type:
         manifest["agent_type"] = agent_type
     manifest["llm_provider"] = binding.provider_id
@@ -2169,6 +2200,8 @@ def _run_generate(args: argparse.Namespace) -> int:
                 formats=args.formats,
                 agent_type=args.agent_type,
                 model=args.model,
+                max_tokens=args.max_tokens,
+                reasoning_effort=args.reasoning_effort,
                 custom_endpoint=args.custom_endpoint,
             )
         )
@@ -2298,6 +2331,8 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument(
         "--model", default=None, help="OpenAI-compatible model identifier."
     )
+    gen.add_argument("--max-tokens", type=int, default=None, help="Maximum output tokens per generation model response.")
+    gen.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high", "xhigh", "max"], default=None, help="Reasoning effort for supported OpenAI models.")
     gen.add_argument(
         "--custom-endpoint",
         default=None,

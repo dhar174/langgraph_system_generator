@@ -272,8 +272,8 @@ lnf build-index
 lnf build-index --use-openai
 ```
 
-CLI generation supports `--model` and `--custom-endpoint` for trusted local
-provider use. Use the API for `temperature` and `max_tokens` overrides. Hosted
+CLI generation supports `--model`, `--custom-endpoint`, `--reasoning-effort`,
+and `--max-tokens`. Use the API for a `temperature` override. Hosted
 custom endpoints require administrator registration; local endpoints require a
 dedicated credential or explicit loopback no-auth. See
 [LLM endpoint security](docs/llm-endpoint-security.md).
@@ -374,7 +374,7 @@ curl -X POST http://localhost:8000/generate \
 ```
 
 Request fields are `prompt`, `messages`, `mode`, `output_dir`, `formats`,
-`model`, `custom_endpoint`, `temperature`, `max_tokens`, and `agent_type`.
+`model`, `custom_endpoint`, `temperature`, `max_tokens`, `reasoning_effort`, and `agent_type`.
 Use `prompt` for the legacy single-turn request shape. Use `messages` for an
 iterative requirements dialog; when `prompt` is omitted, the API derives the
 generation prompt from the latest user message.
@@ -393,6 +393,7 @@ classDiagram
     custom_endpoint : Optional[str]
     temperature : Optional[float]
     max_tokens : Optional[int]
+    reasoning_effort : Optional[str]
     agent_type : Optional[str]
   }
   class DialogMessage {
@@ -401,21 +402,23 @@ classDiagram
   }
 ```
 
-Current web UI model presets under **Advanced Options → Model** are:
+The web UI loads OpenAI model choices from the server's `/model-capabilities`
+registry: `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`.
+The server default remains configurable with `DEFAULT_MODEL`; an exact unlisted
+model ID can still be entered. For these four OpenAI models, optional
+`reasoning_effort` supports `low`, `medium`, `high`, `xhigh`, and `max`; Terra
+and Luna also support `none`. Omission keeps Luna at Notebook Foundry's `low`
+setting and leaves the others at the provider default. Explicit `none` is distinct
+from omission.
 
-- `gpt-6-luna` (default)
-- `gpt-5.5`
-- `gpt-5.4`
-- `gpt-5.4-mini`
-- `gpt-5.4-nano`
-- `gpt-5.2`
-- `gpt-5.2-chat-latest`
-- `gpt-5.1`
-- `gpt-5-mini`
-- `gpt-5-nano`
-
-The API accepts `model` as a string so these IDs can also be supplied directly
-in API requests.
+Optional `max_tokens` / `--max-tokens` limits each generation model response,
+including reasoning tokens. The four profiles allow up to 128000; HTTP and
+durable requests for other models retain their 32768 limit. An omitted value
+uses the provider default. Generated notebooks have separate runtime settings.
+Set `LNF_NOTEBOOK_MODEL` and `LNF_NOTEBOOK_REASONING_EFFORT` to override their
+runtime defaults. See the official [model
+catalog](https://developers.openai.com/api/docs/models) and [reasoning
+guide](https://developers.openai.com/api/docs/guides/reasoning).
 
 ## Deploy to Google Cloud Run
 
@@ -694,8 +697,8 @@ Common environment variables:
 - `LANGSMITH_API_KEY` and `LANGSMITH_PROJECT`: Optional tracing.
 - `VECTOR_STORE_TYPE` and `VECTOR_STORE_PATH`: Retrieval index configuration.
 - `DEFAULT_MODEL` selects the live model. On the official OpenAI endpoint,
-  the default `gpt-6-luna` uses Responses with low reasoning and omits sampling
-  temperature. Other model selections keep their existing configuration.
+  the four current profiles use Responses without sampling parameters; Luna
+  defaults to low reasoning. Other model selections keep their existing configuration.
 - `MAX_REPAIR_ATTEMPTS`: Bounded QA repair loop count.
 - `LNF_OUTPUT_BASE`: Constrains production-facing output paths.
 - `LNF_MAX_CONCURRENT_GENERATIONS`: Shared sync/async API generation concurrency.

@@ -2,7 +2,11 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, Dict, List
+from typing import Any
+
+
+class OutputLimitError(ValueError):
+    """A model response ended at its output token limit."""
 
 
 def get_message_text(message: Any) -> str:
@@ -12,6 +16,17 @@ def get_message_text(message: Any) -> str:
     blocks. Avoid ``str(message.content)``, which would expose Python list and
     dict representations to downstream parsers and may include non-text data.
     """
+    metadata = getattr(message, "response_metadata", {})
+    if isinstance(metadata, Mapping):
+        details = metadata.get("incomplete_details")
+        reason = details.get("reason") if isinstance(details, Mapping) else None
+        if metadata.get("finish_reason") == "length" or (
+            metadata.get("status") == "incomplete"
+            and reason in {"max_output_tokens", "max_tokens"}
+        ):
+            raise OutputLimitError(
+                "Model response was incomplete due to the output token limit."
+            )
     if isinstance(message, str):
         return message
 

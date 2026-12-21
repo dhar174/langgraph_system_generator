@@ -114,6 +114,21 @@ def test_mutation_preserves_original_and_source_identity_ignores_outputs():
         mutate(original, "unreachable-tool")
 
 
+def test_wrong_route_mutation_changes_canonical_decision_writer():
+    notebook = nbformat.v4.new_notebook(
+        cells=[
+            nbformat.v4.new_code_cell(
+                "def request_router_node(state):\n"
+                "    selected_route = decision.route\n"
+                '    return {"route": selected_route}'
+            )
+        ]
+    )
+    mutate(notebook, "wrong-route")
+    assert 'selected_route = "technical"' in notebook.cells[0].source
+    assert 'return {"route": selected_route}' in notebook.cells[0].source
+
+
 def test_tool_codegen_requires_explicit_executable_contract():
     from langgraph_system_generator.notebook.tool_execution import (
         chatbot_tool_node_code,
