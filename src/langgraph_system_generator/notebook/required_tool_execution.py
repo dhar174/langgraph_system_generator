@@ -30,6 +30,7 @@ RUNTIME_HELPER = '''def _lnf_validate_tool_fields(value, fields, label):
 def required_tool_node_code(contract: ToolDataContract, tool_id: str) -> str:
     """Render an explicit call, validation, and state-write for one tool node."""
     tool = next(item for item in contract.tools if item.tool_id == tool_id)
+    optional_ids = {item.tool_id for item in contract.tools if not item.required}
     input_bindings = {}
     output_bindings = {}
     for mapping in contract.mappings:
@@ -39,6 +40,8 @@ def required_tool_node_code(contract: ToolDataContract, tool_id: str) -> str:
                 source.field if source.kind == "state" else mapping.state_field
             )
         if source.kind == "tool" and source.tool_id == tool_id:
+            if target.kind == "tool" and target.tool_id in optional_ids:
+                continue
             state_field = (
                 target.field if target.kind == "state" else mapping.state_field
             )

@@ -223,6 +223,81 @@ def test_legacy_and_optional_tools_are_not_blocked(budget_workflow):
     assert feedback.warnings
 
 
+@pytest.mark.parametrize("required_consumer", ["tool", "state"])
+def test_additional_optional_consumer_is_advisory(
+    budget_workflow, planned_tools, required_consumer
+):
+    from langgraph_system_generator.notebook.required_tool_execution import (
+        required_tool_node_code,
+    )
+
+    workflow = deepcopy(budget_workflow)
+    contract = workflow["tool_data_contract"]
+    contract["tools"].append(
+        {
+            "tool_id": "optional_observer",
+            "node": "observe",
+            "required": False,
+            "execution_path": "deterministic_node",
+            "inputs": {"amount": "string"},
+            "outputs": {},
+        }
+    )
+    contract["mappings"].append(
+        {
+            "from": _endpoint("tool", "monthly_income", "data_processor"),
+            "to": _endpoint("tool", "amount", "optional_observer"),
+            "state_field": "optional_income",
+        }
+    )
+    if required_consumer == "state":
+        mapping = contract["mappings"][3]
+        mapping["to"] = _endpoint("state", "processed_income")
+        mapping.pop("state_field")
+        contract["tools"][1]["inputs"].pop("total_income")
+
+    parsed, issues = validate_tool_data_contract(contract, workflow, planned_tools)
+    assert parsed is not None and issues == []
+    code = required_tool_node_code(parsed, "data_processor")
+    assert "processed_income" in code
+    assert "optional_income" not in code
+    assert "optional_observer" not in code
+
+
+def test_optional_consumer_alone_does_not_satisfy_required_output(
+    budget_workflow, planned_tools
+):
+    workflow = deepcopy(budget_workflow)
+    contract = workflow["tool_data_contract"]
+    contract["tools"][1]["inputs"].pop("total_income")
+    contract["mappings"].pop(3)
+    contract["tools"].append(
+        {
+            "tool_id": "optional_observer",
+            "node": "observe",
+            "required": False,
+            "execution_path": "deterministic_node",
+            "inputs": {"amount": "number"},
+            "outputs": {},
+        }
+    )
+    contract["mappings"].append(
+        {
+            "from": _endpoint("tool", "monthly_income", "data_processor"),
+            "to": _endpoint("tool", "amount", "optional_observer"),
+            "state_field": "optional_income",
+        }
+    )
+    with pytest.raises(GenerationError) as error:
+        ToolchainEngineer._planning_result(
+            workflow, planned_tools, ToolPlanningFeedback()
+        )
+    assert any(
+        issue["code"] == "output_mapping" and issue["tool_id"] == "data_processor"
+        for issue in error.value.details["issues"]
+    )
+
+
 def test_unplanned_graph_claim_is_not_marked_executable():
     from langgraph_system_generator.qa.summary import build_tool_contract_summary
 

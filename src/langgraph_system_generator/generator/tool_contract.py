@@ -281,6 +281,15 @@ def validate_tool_data_contract(
         }
         if not (ids & required):
             continue
+        if (
+            source.kind == target.kind == "tool"
+            and source.tool_id in required
+            and target.tool_id in by_id
+            and target.tool_id not in required
+        ):
+            # Optional consumers are advisory and do not satisfy required output
+            # consumption. They do not alter the required data path.
+            continue
         bad = False
 
         def endpoint_type(
@@ -319,11 +328,6 @@ def validate_tool_data_contract(
         if target.kind == "tool":
             incoming[(target.tool_id or "", target.field)] += 1
         if source.kind == target.kind == "tool":
-            if source.tool_id in required and target.tool_id not in required:
-                add(
-                    "optional_consumer",
-                    "A required tool output cannot rely solely on an optional tool consumer.",
-                )
             if target.tool_id in required and source.tool_id not in required:
                 add(
                     "optional_producer",

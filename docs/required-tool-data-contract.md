@@ -15,6 +15,8 @@ field or to a tool field. A tool-to-tool mapping also names the intermediate
 appear in the graph's `state_schema`. Supported primitive field types are
 `string`, `integer`, `number`, `boolean`, `object`, and `array`; an integer
 producer may feed a number consumer. Names are not inferred or aliased.
+Units and time frequencies are not represented by these primitive types; the
+contract cannot infer or convert undeclared units or frequencies.
 Contract fields use their own lowercase state names: existing pattern-owned
 control, output, and reducer fields are reserved. When another tool produces a
 field, map that producer directly instead of treating the field as an
@@ -46,7 +48,8 @@ input of `schema_validator` without assuming the field names are identical:
 This is a fragment: a complete contract must also map the processor input and
 validator output, declare their state fields, and identify the same tool nodes
 and paths in graph reachability metadata. A required tool cannot depend on an
-optional producer or use an optional consumer as its required output path.
+optional producer or use an optional consumer as its only required output path.
+An additional optional consumer does not block an otherwise valid required path.
 Invalid required bindings or incompatible mappings fail with structured
 planning evidence before notebook composition. Unsupported optional-only
 contracts remain advisory.
