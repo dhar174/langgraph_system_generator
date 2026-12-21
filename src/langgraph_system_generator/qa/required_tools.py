@@ -820,6 +820,37 @@ class RequiredToolContractRule(QAValidationRule):
                             "tool_id": target_tool.tool_id,
                         }
                     )
+                elif source_tool and target_tool:
+                    if source_tool.node == target_tool.node or _reachable(
+                        emitted_graph, "START", target_tool.node, avoid=source_tool.node
+                    ):
+                        issues.append(
+                            {
+                                "code": "bypassed_emitted_tool_producer",
+                                "tool_id": target_tool.tool_id,
+                            }
+                        )
+                    elif not _producer_corridor_preserves_state(
+                        emitted_graph,
+                        source_tool.node,
+                        target_tool.node,
+                        registrations,
+                        functions,
+                        statements,
+                        graph_start,
+                        graph_end,
+                        {
+                            tool.node: required_tool_node_code(contract, tool.tool_id)
+                            for tool in required
+                        },
+                    ):
+                        issues.append(
+                            {
+                                "code": "unproven_tool_data_path",
+                                "tool_id": target_tool.tool_id,
+                                "field": mapping.state_field,
+                            }
+                        )
 
         for mapping in contract.mappings:
             if mapping.source.kind != "tool" or mapping.target.kind != "state":

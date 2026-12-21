@@ -19,6 +19,8 @@ _PROTECTED_STATE_FIELDS = {
     "route",
     "route_reasoning",
     "route_history",
+    "last_routed_message_id",
+    "last_routed_message_fingerprint",
     "results",
     "final_output",
     "next_agent",
@@ -494,6 +496,19 @@ def validate_tool_data_contract(
                     "unreachable_consumer",
                     f"Consumer '{target.tool_id}' is not reachable from producer '{source.tool_id}'.",
                 )
+            elif source.tool_id in required and target.tool_id in required:
+                producer_node = by_id[source.tool_id].node
+                consumer_node = by_id[target.tool_id].node
+                entry = workflow.get("entry_point")
+                if producer_node == consumer_node or (
+                    isinstance(entry, str)
+                    and _reachable(workflow, entry, consumer_node, avoid=producer_node)
+                ):
+                    add(
+                        "bypassed_tool_producer",
+                        f"Required consumer '{target.tool_id}' can run without producer '{source.tool_id}'.",
+                        target.tool_id,
+                    )
         elif mapping.state_field is not None:
             add(
                 "unexpected_state_binding",

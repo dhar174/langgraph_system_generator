@@ -49,6 +49,9 @@ This is a fragment: a complete contract must also map the processor input and
 validator output, declare their state fields, and identify the same tool nodes
 and paths in graph reachability metadata. A required tool cannot depend on an
 optional producer or use an optional consumer as its only required output path.
+Every required tool-to-tool mapping requires the producer to run before its
+consumer. Static QA checks that the emitted path cannot bypass the producer
+and that intermediate nodes preserve the mapped values.
 An additional optional consumer does not block an otherwise valid required path.
 Invalid required bindings or incompatible mappings fail with structured
 planning evidence before notebook composition. Unsupported optional-only

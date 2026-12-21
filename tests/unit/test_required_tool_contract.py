@@ -171,6 +171,8 @@ def test_contract_survives_graph_normalization_and_export(
         ("optional_producer", "optional_producer"),
         ("implicit_producer", "ambiguous_state_producer"),
         ("protected_state", "reserved_state_field"),
+        ("bypass", "bypassed_tool_producer"),
+        ("self_mapping", "bypassed_tool_producer"),
     ],
 )
 def test_required_contract_fails_before_composition(
@@ -201,6 +203,18 @@ def test_required_contract_fails_before_composition(
     elif fault == "protected_state":
         workflow["state_schema"]["route_history"] = "array"
         workflow["tool_data_contract"]["state_fields"]["route_history"] = "array"
+    elif fault == "bypass":
+        workflow["entry_point"] = "choose"
+        workflow["nodes"].append({"name": "choose", "purpose": "choose a path"})
+        workflow["conditional_edges"] = [
+            {"from": "choose", "branches": {"budget": "calculate", "direct": "validate"}}
+        ]
+    elif fault == "self_mapping":
+        workflow["tool_data_contract"]["mappings"][0] = {
+            "from": _endpoint("tool", "monthly_income", "data_processor"),
+            "to": _endpoint("tool", "income", "data_processor"),
+            "state_field": "processed_income",
+        }
     else:
         tools.pop()
     with pytest.raises(GenerationError) as error:
@@ -208,6 +222,38 @@ def test_required_contract_fails_before_composition(
     assert error.value.code == "required_tool_contract_invalid"
     assert error.value.phase == "tool_planning"
     assert expected in {issue["code"] for issue in error.value.details["issues"]}
+
+
+def test_required_tool_producer_check_allows_unrelated_branch(budget_workflow, planned_tools):
+    workflow = deepcopy(budget_workflow)
+    workflow["entry_point"] = "choose"
+    workflow["nodes"].extend(
+        [
+            {"name": "choose", "purpose": "choose a path"},
+            {"name": "other", "purpose": "handle another request"},
+        ]
+    )
+    workflow["conditional_edges"] = [
+        {"from": "choose", "branches": {"budget": "calculate", "other": "other"}}
+    ]
+    contract, issues = validate_tool_data_contract(
+        workflow["tool_data_contract"], workflow, planned_tools
+    )
+    assert contract is not None
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    "name", ["last_routed_message_id", "last_routed_message_fingerprint"]
+)
+def test_router_owned_state_fields_are_reserved(budget_workflow, planned_tools, name):
+    workflow = deepcopy(budget_workflow)
+    workflow["state_schema"][name] = "string"
+    workflow["tool_data_contract"]["state_fields"][name] = "string"
+    _, issues = validate_tool_data_contract(
+        workflow["tool_data_contract"], workflow, planned_tools
+    )
+    assert "reserved_state_field" in {issue.code for issue in issues}
 
 
 def test_legacy_and_optional_tools_are_not_blocked(budget_workflow):
@@ -665,6 +711,20 @@ def schema_validator(
     equivalent_report = validate_cells(equivalent)
     assert equivalent_report is not None and equivalent_report.passed
 
+    bypassed = [cell.model_copy(deep=True) for cell in all_cells]
+    bypassed_graph_cell = next(
+        cell for cell in bypassed if branch_statement in cell.content
+    )
+    bypassed_graph_cell.content = bypassed_graph_cell.content.replace(
+        '{"budget": "calculate", "other": "other"}',
+        '{"budget": "calculate", "other": "validate"}',
+    )
+    bypassed_report = validate_cells(bypassed)
+    assert bypassed_report is not None and not bypassed_report.passed
+    assert "bypassed_emitted_tool_producer" in {
+        issue["code"] for issue in bypassed_report.evidence["issues"]
+    }
+
     compile_call = "graph = workflow.compile("
     for extra_edge, expected_code in (
         (
@@ -846,6 +906,11 @@ def schema_validator(
         if not expected_pass:
             assert any(
                 issue["code"] == "unproven_state_consumer"
+                and issue["field"] == "remaining"
+                for issue in middle_report.evidence["issues"]
+            )
+            assert any(
+                issue["code"] == "unproven_tool_data_path"
                 and issue["field"] == "remaining"
                 for issue in middle_report.evidence["issues"]
             )
@@ -1060,6 +1125,30 @@ def schema_validator(
         == "other"
     )
     assert calls == []
+
+    # Demonstrate the consequences of the rejected bypass on fresh and stale state.
+    exec(bypassed_graph_cell.content, namespace)  # noqa: S102 - trusted synthetic fixture
+    bypassed_graph = namespace["graph"]
+    bypassed_input = {
+        "messages": [HumanMessage(content="other")],
+        "income": 3000,
+        "expenses": 1000,
+        "savings": 200,
+    }
+    with pytest.raises(KeyError, match="processed_income"):
+        bypassed_graph.invoke(bypassed_input)
+    stale = bypassed_graph.invoke(
+        {
+            **bypassed_input,
+            "processed_income": 1,
+            "processed_expenses": 1,
+            "processed_savings": 0,
+            "remaining": 0,
+        }
+    )
+    assert json.loads(stale["final_output"]) == {"remaining": 0, "validated": True}
+    assert [call[0] for call in calls] == ["validator"]
+    calls.clear()
     with pytest.raises(ValueError, match="negative amounts"):
         compiled.invoke(
             {
