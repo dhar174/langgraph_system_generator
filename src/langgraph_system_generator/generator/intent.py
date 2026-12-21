@@ -310,6 +310,25 @@ def _deterministic_payload(
             r"\b(?:create|make|build|design)\s+(?:an?\s+|the\s+)?([^.!?\n]{1,180}?)\s+notebook\b",
             text,
         )
+        if author and re.search(
+            r"\b(?:not|never|without|cannot|can't|doesn't|don't|won't)\b"
+            r"[^.;!?]{0,50}\b(?:generat\w*|creat\w*|build\w*|author\w*)\b",
+            author.group(0),
+            re.IGNORECASE,
+        ):
+            # The action itself was denied, even though the match started earlier.
+            if (
+                application
+                and application.start() <= author.start() < application.end()
+            ):
+                application = None
+            author = None
+            if result.get("runtime_kind") == "notebook_authoring":
+                result["runtime_kind"] = "unknown"
+                result["application_objective"] = {
+                    "status": "ambiguous",
+                    "source": source,
+                }
         if (
             author
             and application

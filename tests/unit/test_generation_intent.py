@@ -384,6 +384,13 @@ def test_request_summary_retains_base_objective_until_user_refines_it():
     assert retracted.runtime_kind == "unknown"
     assert retracted.application_objective.status == "ambiguous"
     assert retracted.application_objective.source.turn == 2
+    author_retracted = normalize_generation_intent(
+        AUTHOR,
+        [{"role": "user", "content": "The assistant does not generate notebooks."}],
+    )
+    assert author_retracted.runtime_kind == "unknown"
+    assert author_retracted.application_objective.status == "ambiguous"
+    assert author_retracted.application_objective.source.role == "user"
 
 
 @pytest.mark.parametrize(
@@ -396,6 +403,18 @@ def test_request_summary_retains_base_objective_until_user_refines_it():
         ),
         ('Explain "an assistant that generates notebooks".', "unknown", "unknown"),
         ("Create a 'budget' notebook.", "unknown", "unknown"),
+        (
+            "Create an assistant that does not generate notebooks; it manages budgets.",
+            "unknown",
+            "ambiguous",
+        ),
+        ("Create an assistant that never generates notebooks.", "unknown", "unknown"),
+        ("Create an assistant that doesn't generate notebooks.", "unknown", "unknown"),
+        (
+            "Create a budget notebook and an assistant that does not generate notebooks.",
+            "application",
+            "assumed",
+        ),
         (
             "Create a budget notebook and an assistant that generates notebooks.",
             "unknown",
