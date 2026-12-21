@@ -1839,6 +1839,8 @@ async def generate_artifacts(
         serialized.get("tools_plan") or [],
         graph_exports,
         serialized_qa_reports,
+        candidate_sha256=outcome_arguments["candidate_sha256"],
+        required_contract=(serialized.get("workflow_design") or {}).get("tool_data_contract"),
     )
 
     manifest: Dict[str, Any] = {
