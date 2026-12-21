@@ -183,9 +183,13 @@ advancedToggle.addEventListener('click', () => {
     }
 });
 
-// Temperature slider update
-temperatureSlider.addEventListener('input', (e) => {
-    tempValue.textContent = e.target.value;
+form.addEventListener('input', (e) => {
+    if (e.target === temperatureSlider) {
+        tempValue.textContent = temperatureSlider.value;
+    } else if (e.target === customModelInput || e.target === customEndpointInput) {
+        pendingHistoryReasoning = null;
+        refreshModelControls();
+    }
 });
 
 // Model selection - show/hide custom endpoint field
@@ -198,8 +202,6 @@ modelSelect.addEventListener('change', (e) => {
     pendingHistoryReasoning = null;
     refreshModelControls();
 });
-customModelInput.addEventListener('input', () => { pendingHistoryReasoning = null; refreshModelControls(); });
-customEndpointInput.addEventListener('input', () => { pendingHistoryReasoning = null; refreshModelControls(); });
 loadModelCapabilities();
 
 // Sync HTML attributes with JavaScript constants on page load

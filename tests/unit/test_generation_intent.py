@@ -335,6 +335,7 @@ async def test_api_stub_and_package_stub_publish_the_same_intent(tmp_path, monke
 
     from langgraph_system_generator.api import server
 
+    monkeypatch.setattr(server, "_shutting_down", False)
     monkeypatch.setattr(server, "_BASE_OUTPUT", tmp_path)
     monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
     direct = await cli.generate_artifacts(

@@ -54,7 +54,7 @@ def test_default_configuration_cell_uses_responses_for_luna():
         in code
     )
     assert "use_responses_api=True" in code
-    assert 'reasoning={"effort": "low"}' in code
+    assert 'kwargs["reasoning"] = {"effort": "low"}' in code
     assert 'output_version="responses/v1"' in code
     assert 'kwargs["temperature"] = temperature' in code
     compile(code, "default-configuration-cell", "exec")
