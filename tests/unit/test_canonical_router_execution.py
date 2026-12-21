@@ -307,6 +307,58 @@ def test_declared_aggregator_still_runs_after_specialist():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["aggregator", "synthesizer"])
+async def test_chatbot_aggregator_preserves_specialist_result(monkeypatch, role):
+    monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
+    schema = _schema()
+    schema["nodes"][0]["purpose"] = "Route chatbot requests"
+    schema["nodes"].append(
+        {"name": "aggregate", "role": role, "purpose": "Combine outputs"}
+    )
+    schema["edges"] = [
+        {"from": edge["from"], "to": "aggregate"} for edge in schema["edges"]
+    ]
+    schema["edges"].append({"from": "aggregate", "to": "terminal"})
+    design = {
+        "architecture_type": "router",
+        "nodes": schema["nodes"],
+        "state_schema": schema["state_schema"],
+        "graph_exports": {"schema": schema, "mermaid": "flowchart TD"},
+    }
+    composition = await NotebookComposer().compose_notebook(
+        notebook_plan=NotebookPlan(
+            title="Support chatbot",
+            sections=[],
+            patterns_used=["router"],
+            architecture_type="router",
+        ),
+        workflow_design=design,
+        tools=[],
+        architecture={"architecture_type": "router", "justification": "Support"},
+    )
+    graph, calls, _ = _build(schema, decision="billing", cells=composition.cells)
+    updates = list(
+        graph.stream(
+            {"messages": [HumanMessage(content="hello")]}, stream_mode="updates"
+        )
+    )
+    assert [node for step in updates for node in step] == [
+        "request_router",
+        "billing_specialist",
+        "aggregate",
+        "terminal",
+    ]
+    expected = "billing_specialist completed: hello"
+    assert updates[1]["billing_specialist"]["results"] == {
+        "billing_specialist": expected
+    }
+    assert updates[1]["billing_specialist"]["final_output"] == expected
+    assert updates[2]["aggregate"]["final_output"] == expected
+    assert updates[3]["terminal"] is None
+    assert calls == ["classify"]
+
+
+@pytest.mark.asyncio
 async def test_full_notebook_composition_executes_canonical_router(monkeypatch):
     monkeypatch.setattr(composer_module, "ChatOpenAI", lambda **kwargs: object())
     schema = _schema()
@@ -671,7 +723,11 @@ async def test_chatbot_verifier_survives_canonical_router_composition(monkeypatc
 
 @pytest.mark.parametrize(
     ("decision", "target"),
-    [("__end__", "billing_specialist"), ("END", "technical_specialist")],
+    [
+        ("__end__", "billing_specialist"),
+        ("END", "technical_specialist"),
+        (" padded ", "billing_specialist"),
+    ],
 )
 def test_boundary_like_labels_stay_distinct_from_destination_sentinels(
     decision, target
@@ -680,6 +736,7 @@ def test_boundary_like_labels_stay_distinct_from_destination_sentinels(
     schema["conditional_edges"][0]["branches"] = {
         "__end__": "billing_specialist",
         "END": "technical_specialist",
+        " padded ": "billing_specialist",
         "other": "unsupported_fallback",
     }
     graph, calls, cells = _build(schema, decision=decision)

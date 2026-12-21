@@ -1676,7 +1676,9 @@ Generate the complete Python function implementation."""
                     not role and name.lower() in {"terminal", "finish"}
                 )
                 if router_contract is not None and (
-                    name == router_contract.source or structural
+                    name == router_contract.source
+                    or structural
+                    or role in {"aggregator", "synthesizer"}
                 ) and name in canonical_cells:
                     cells.append(canonical_cells[name])
                     continue
@@ -2970,7 +2972,7 @@ def {identifier}_node(state: WorkflowState) -> dict:
         ) -> None:
             spec = _route_spec(source)
             key = (
-                str(label or "").strip()
+                str(label)
                 if router_contract is not None and source == router_contract.source
                 else _branch_key(label)
             )
