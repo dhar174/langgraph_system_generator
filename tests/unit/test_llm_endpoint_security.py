@@ -254,7 +254,8 @@ async def test_successful_responses_body_remains_available_to_sdk(outbound, asyn
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content_type", ["text/event-stream", "application/json"])
-async def test_responses_streams_are_not_buffered_by_response_hooks(monkeypatch, content_type):
+@pytest.mark.parametrize("stream_mode", ["body", "raw_header"])
+async def test_responses_streams_are_not_buffered_by_response_hooks(monkeypatch, content_type, stream_mode):
     hooks = {}
 
     class SyncStream(httpx.SyncByteStream):
@@ -270,13 +271,22 @@ async def test_responses_streams_are_not_buffered_by_response_hooks(monkeypatch,
     def fake_client(kind):
         def create(**kwargs):
             hooks[kind] = kwargs["event_hooks"]["response"][0]
+            hooks[kind + "_request"] = kwargs["event_hooks"]["request"][0]
             return object()
         return create
 
     monkeypatch.setattr(_llm, "Client", fake_client("sync"))
     monkeypatch.setattr(_llm, "AsyncClient", fake_client("async"))
     build_chat_llm(model_config=ModelConfig(model="gpt-6-luna"), chat_openai_class=lambda **kwargs: object())
-    request = httpx.Request("POST", OPENAI_BASE + "/responses", json={"stream": True})
+    request = httpx.Request(
+        "POST", OPENAI_BASE + "/responses",
+        json={"stream": True} if stream_mode == "body" else {"model": "gpt-6-luna"},
+        headers={"x-stainless-raw-response": "stream"} if stream_mode == "raw_header" else {},
+    )
+    hooks["sync_request"](request)
+    await hooks["async_request"](request)
+    if stream_mode == "raw_header":
+        assert request.headers["x-stainless-raw-response"] == "stream"
     sync_response = httpx.Response(200, headers={"content-type": content_type}, request=request, stream=SyncStream())
     async_response = httpx.Response(200, headers={"content-type": content_type}, request=request, stream=AsyncStream())
     hooks["sync"](sync_response)

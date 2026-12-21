@@ -122,6 +122,7 @@ def build_chat_llm(
             200 <= response.status_code < 300
             and str(response.request.url) == binding.base_url + "/responses"
             and content_type.startswith("application/json")
+            and response.request.headers.get("x-stainless-raw-response") != "stream"
         ):
             return False
         try:
