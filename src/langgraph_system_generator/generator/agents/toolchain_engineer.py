@@ -29,12 +29,13 @@ from langgraph_system_generator.generator.tool_registry import (
     get_tool_registry,
     normalize_tool_token,
 )
+from langgraph_system_generator.generator.tool_contract import validate_tool_data_contract
 from langgraph_system_generator.generator.utils import (
     OutputLimitError,
     extract_json_from_llm_response,
     get_message_text,
 )
-from langgraph_system_generator.utils.error_handling import safe_exception_summary
+from langgraph_system_generator.utils.error_handling import GenerationError, safe_exception_summary
 from langgraph_system_generator.utils.config import ModelConfig
 
 
@@ -603,6 +604,27 @@ class ToolchainEngineer:
         self._validate_dependencies(deduplicated_tools, feedback)
         return deduplicated_tools
 
+    @staticmethod
+    def _planning_result(
+        workflow_design: Dict[str, Any], tools: List[ToolSpec], feedback: ToolPlanningFeedback
+    ) -> ToolPlanningResult:
+        """Reject explicit required-tool mismatches before notebook composition."""
+        _, issues = validate_tool_data_contract(
+            workflow_design.get("tool_data_contract"), workflow_design, tools
+        )
+        blocking = [issue for issue in issues if issue.severity == "error"]
+        feedback.warnings.extend(issue.message for issue in issues if issue.severity == "warning")
+        if blocking:
+            raise GenerationError(
+                "The required tool data contract could not be planned.",
+                code="required_tool_contract_invalid",
+                phase="tool_planning",
+                hint="Correct the explicit tool bindings, types, and field mappings before composing the notebook.",
+                details={"issues": [issue.model_dump(exclude_none=True) for issue in blocking]},
+                status_code=422,
+            )
+        return ToolPlanningResult(tools=tools, feedback=feedback)
+
     async def plan_tools(
         self, workflow_design: Dict[str, Any], constraints: List[Constraint], *,
         generation_intent: GenerationIntent | None = None,
@@ -673,6 +695,9 @@ Requirements:
 Intake intent (advisory):
 {generation_intent.model_dump_json() if generation_intent else "not available"}
 
+Explicit required-tool contract (preserve these exact canonical tool IDs and configurations):
+{json.dumps(workflow_design.get("tool_data_contract"), sort_keys=True)}
+
 Identify needed tools."""
         )
 
@@ -687,9 +712,8 @@ Identify needed tools."""
             feedback.fallback_used = True
             feedback.fallback_reason = f"Tool planning fell back to heuristic inference after payload parsing failed: {safe_exception_summary(exc)}"
             self._append_unique(feedback.warnings, feedback.fallback_reason)
-            return ToolPlanningResult(
-                tools=self._finalize_tools(heuristic_tools, constraints, feedback),
-                feedback=feedback,
+            return self._planning_result(
+                workflow_design, self._finalize_tools(heuristic_tools, constraints, feedback), feedback
             )
 
         normalized_tools = self._normalize_llm_tools(payload, feedback)
@@ -699,10 +723,7 @@ Identify needed tools."""
             feedback,
         )
         if self._has_usable_tools(finalized_normalized_tools):
-            return ToolPlanningResult(
-                tools=finalized_normalized_tools,
-                feedback=feedback,
-            )
+            return self._planning_result(workflow_design, finalized_normalized_tools, feedback)
 
         feedback.fallback_used = True
         feedback.fallback_reason = (
@@ -714,7 +735,6 @@ Identify needed tools."""
         combined_tools.extend(
             tool for tool in finalized_normalized_tools if tool.status == "unsupported"
         )
-        return ToolPlanningResult(
-            tools=self._finalize_tools(combined_tools, constraints, feedback),
-            feedback=feedback,
+        return self._planning_result(
+            workflow_design, self._finalize_tools(combined_tools, constraints, feedback), feedback
         )

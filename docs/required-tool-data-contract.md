@@ -1,0 +1,72 @@
+# Required tool data contracts
+
+Graph designs can carry an optional `tool_data_contract` in addition to the
+existing `tool_reachability` metadata. The contract is versioned and applies
+only to entries explicitly marked `required: true`. Existing notebooks and
+optional or demo tools do not become required merely because a node lists them
+in `required_tools`.
+
+Each required tool declares its canonical registry ID, its graph node and
+execution path (`deterministic_node` or `tool_node`), plus exact typed input
+and output field names. Every required input has exactly one explicit source;
+every required output has an explicit consumer. Endpoints refer to a state
+field or to a tool field. A tool-to-tool mapping also names the intermediate
+`state_field` that carries the value. All contract state fields must also
+appear in the graph's `state_schema`. Supported primitive field types are
+`string`, `integer`, `number`, `boolean`, `object`, and `array`; an integer
+producer may feed a number consumer. Names are not inferred or aliased.
+Contract fields use their own lowercase state names: existing pattern-owned
+control, output, and reducer fields are reserved. When another tool produces a
+field, map that producer directly instead of treating the field as an
+independent initial-state source.
+
+For example, the following fragment maps the output of `data_processor` to the
+input of `schema_validator` without assuming the field names are identical:
+
+```json
+{
+  "schema_version": 1,
+  "state_fields": {"processed_income": "number"},
+  "tools": [
+    {"tool_id": "data_processor", "node": "calculate", "required": true,
+     "execution_path": "deterministic_node", "inputs": {"income": "number"},
+     "outputs": {"monthly_income": "number"}},
+    {"tool_id": "schema_validator", "node": "validate", "required": true,
+     "execution_path": "deterministic_node", "inputs": {"total_income": "number"},
+     "outputs": {"valid": "boolean"}}
+  ],
+  "mappings": [
+    {"from": {"kind": "tool", "tool_id": "data_processor", "field": "monthly_income"},
+     "to": {"kind": "tool", "tool_id": "schema_validator", "field": "total_income"},
+     "state_field": "processed_income"}
+  ]
+}
+```
+
+This is a fragment: a complete contract must also map the processor input and
+validator output, declare their state fields, and identify the same tool nodes
+and paths in graph reachability metadata. A required tool cannot depend on an
+optional producer or use an optional consumer as its required output path.
+Invalid required bindings or incompatible mappings fail with structured
+planning evidence before notebook composition. Unsupported optional-only
+contracts remain advisory.
+
+The composer binds each required tool by canonical ID and emits a node that
+checks input and output field types and writes only explicitly mapped state.
+The `tool_node` form binds the declared tool to the configured model, sends the
+declared input arguments to that model, and invokes a LangGraph `ToolNode` only
+when the model requests that tool with the exact arguments. A mismatched call or
+result raises an error. This does not change endpoint or credential policy.
+
+Static QA checks the final candidate's declared types, tool binding, node
+registration, emitted graph paths, mapped dataflow, and a downstream read of
+tool outputs mapped to state. It recognizes a deliberately narrow subset of
+tool return expressions; other valid Python can remain unproven and be reported
+as blocking until a verifiable implementation is supplied. QA does not prove
+the correctness of the tool's domain logic, all conditional paths, provider
+behavior, or full notebook execution. No automatic mapping repair is attempted.
+The manifest distinguishes static structural evidence from execution, and does
+not promote a report belonging to a different candidate.
+
+LangChain references: [Tools](https://docs.langchain.com/oss/python/langchain/tools)
+and [Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api).

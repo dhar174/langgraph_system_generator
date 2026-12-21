@@ -1,0 +1,587 @@
+"""Offline examples for explicit required-tool planning contracts."""
+
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from langgraph_system_generator.generator.agents.graph_designer import GraphDesigner
+from langgraph_system_generator.generator.agents.notebook_composer import (
+    NotebookComposer,
+)
+from langgraph_system_generator.generator.agents.toolchain_engineer import (
+    ToolchainEngineer,
+)
+from langgraph_system_generator.generator.graph_design_registry import (
+    build_graph_exports,
+    get_graph_design_registry,
+    normalize_graph_design,
+)
+from langgraph_system_generator.generator.state import (
+    CellSpec,
+    NotebookCompositionFeedback,
+    ToolPlanningFeedback,
+    ToolSpec,
+)
+from langgraph_system_generator.generator.tool_contract import (
+    validate_tool_data_contract,
+)
+from langgraph_system_generator.generator.tool_registry import get_tool_registry
+from langgraph_system_generator.utils.error_handling import GenerationError
+
+
+def _endpoint(kind, field, tool_id=None):
+    value = {"kind": kind, "field": field}
+    if tool_id is not None:
+        value["tool_id"] = tool_id
+    return value
+
+
+@pytest.fixture
+def budget_contract():
+    state_fields = {
+        "income": "number",
+        "expenses": "number",
+        "savings": "number",
+        "processed_income": "number",
+        "processed_expenses": "number",
+        "remaining": "number",
+        "processed_savings": "number",
+        "validated": "boolean",
+    }
+    tools = [
+        {
+            "tool_id": "data_processor",
+            "node": "calculate",
+            "required": True,
+            "execution_path": "deterministic_node",
+            "inputs": {"income": "number", "expenses": "number", "savings": "number"},
+            "outputs": {
+                "monthly_income": "number",
+                "monthly_expenses": "number",
+                "monthly_savings": "number",
+                "remaining": "number",
+            },
+        },
+        {
+            "tool_id": "schema_validator",
+            "node": "validate",
+            "required": True,
+            "execution_path": "deterministic_node",
+            "inputs": {
+                "total_income": "number",
+                "total_expenses": "number",
+                "total_savings": "number",
+                "remaining": "number",
+            },
+            "outputs": {"valid": "boolean"},
+        },
+    ]
+    mappings = [
+        {
+            "from": _endpoint("state", name),
+            "to": _endpoint("tool", name, "data_processor"),
+        }
+        for name in ("income", "expenses", "savings")
+    ]
+    for output, target, state in (
+        ("monthly_income", "total_income", "processed_income"),
+        ("monthly_expenses", "total_expenses", "processed_expenses"),
+        ("monthly_savings", "total_savings", "processed_savings"),
+        ("remaining", "remaining", "remaining"),
+    ):
+        mappings.append(
+            {
+                "from": _endpoint("tool", output, "data_processor"),
+                "to": _endpoint("tool", target, "schema_validator"),
+                "state_field": state,
+            }
+        )
+    mappings.append(
+        {
+            "from": _endpoint("tool", "valid", "schema_validator"),
+            "to": _endpoint("state", "validated"),
+        }
+    )
+    return {
+        "schema_version": 1,
+        "state_fields": state_fields,
+        "tools": tools,
+        "mappings": mappings,
+    }
+
+
+@pytest.fixture
+def budget_workflow(budget_contract):
+    return {
+        "architecture_type": "router",
+        "entry_point": "calculate",
+        "state_schema": {
+            name: typ for name, typ in budget_contract["state_fields"].items()
+        },
+        "nodes": [
+            {"name": "calculate", "purpose": "calculate"},
+            {"name": "validate", "purpose": "validate"},
+        ],
+        "edges": [{"from": "calculate", "to": "validate"}],
+        "tool_reachability": [
+            {
+                "tool_id": tool["tool_id"],
+                "node": tool["node"],
+                "execution_path": tool["execution_path"],
+            }
+            for tool in budget_contract["tools"]
+        ],
+        "tool_data_contract": budget_contract,
+    }
+
+
+@pytest.fixture
+def planned_tools():
+    return [
+        ToolSpec(tool_id=tool_id, name=tool_id, category="test", purpose="fixture")
+        for tool_id in ("data_processor", "schema_validator")
+    ]
+
+
+def test_contract_survives_graph_normalization_and_export(
+    budget_workflow, budget_contract, planned_tools
+):
+    registration = get_graph_design_registry().get("router")
+    graph = normalize_graph_design(budget_workflow, "router", registration)
+    exports = build_graph_exports(graph, registration)
+    assert graph.to_workflow_design_payload()["tool_data_contract"] == budget_contract
+    assert exports.schema["tool_data_contract"] == budget_contract
+    contract, issues = validate_tool_data_contract(
+        budget_contract, budget_workflow, planned_tools
+    )
+    assert contract is not None
+    assert issues == []
+
+
+@pytest.mark.parametrize(
+    "fault,expected",
+    [
+        ("missing_binding", "missing_graph_binding"),
+        ("incompatible", "incompatible_fields"),
+        ("missing_mapping", "input_mapping"),
+        ("unreachable", "unreachable_consumer"),
+        ("missing_tool", "missing_planned_tool"),
+        ("optional_producer", "optional_producer"),
+        ("implicit_producer", "ambiguous_state_producer"),
+        ("protected_state", "reserved_state_field"),
+    ],
+)
+def test_required_contract_fails_before_composition(
+    budget_workflow, planned_tools, fault, expected
+):
+    workflow = deepcopy(budget_workflow)
+    tools = list(planned_tools)
+    if fault == "missing_binding":
+        workflow["tool_reachability"].pop()
+    elif fault == "incompatible":
+        workflow["tool_data_contract"]["tools"][1]["inputs"]["total_income"] = "string"
+    elif fault == "missing_mapping":
+        workflow["tool_data_contract"]["mappings"].pop(0)
+    elif fault == "unreachable":
+        workflow["edges"] = []
+    elif fault == "optional_producer":
+        workflow["tool_data_contract"]["tools"][0]["required"] = False
+    elif fault == "implicit_producer":
+        mapping = workflow["tool_data_contract"]["mappings"][3]
+        mapping["to"] = _endpoint("state", "processed_income")
+        mapping.pop("state_field")
+        workflow["tool_data_contract"]["mappings"].append(
+            {
+                "from": _endpoint("state", "processed_income"),
+                "to": _endpoint("tool", "total_income", "schema_validator"),
+            }
+        )
+    elif fault == "protected_state":
+        workflow["state_schema"]["route_history"] = "array"
+        workflow["tool_data_contract"]["state_fields"]["route_history"] = "array"
+    else:
+        tools.pop()
+    with pytest.raises(GenerationError) as error:
+        ToolchainEngineer._planning_result(workflow, tools, ToolPlanningFeedback())
+    assert error.value.code == "required_tool_contract_invalid"
+    assert error.value.phase == "tool_planning"
+    assert expected in {issue["code"] for issue in error.value.details["issues"]}
+
+
+def test_legacy_and_optional_tools_are_not_blocked(budget_workflow):
+    assert validate_tool_data_contract(None, budget_workflow, [])[1] == []
+    optional = deepcopy(budget_workflow["tool_data_contract"])
+    for tool in optional["tools"]:
+        tool["required"] = False
+    assert validate_tool_data_contract(optional, {}, [])[1] == []
+    optional["schema_version"] = 999
+    feedback = ToolPlanningFeedback()
+    ToolchainEngineer._planning_result({"tool_data_contract": optional}, [], feedback)
+    assert feedback.warnings
+
+
+def test_unplanned_graph_claim_is_not_marked_executable():
+    from langgraph_system_generator.qa.summary import build_tool_contract_summary
+
+    summary = build_tool_contract_summary(
+        [],
+        {
+            "schema": {
+                "tool_reachability": [
+                    {
+                        "tool_id": "unknown",
+                        "node": "tools",
+                        "execution_path": "tool_node",
+                    }
+                ]
+            }
+        },
+    )
+    assert summary["executable_tools"] == []
+    assert summary["unclassified_tools"][0]["status"] == "missing_planned_tool"
+
+
+@pytest.mark.asyncio
+async def test_real_design_and_planner_paths_keep_the_contract(budget_workflow):
+    from langchain_core.messages import AIMessage
+
+    designer = GraphDesigner.__new__(GraphDesigner)
+    designer.registry = get_graph_design_registry()
+    designer.llm = SimpleNamespace(
+        ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps(budget_workflow)))
+    )
+    design = await designer.design_workflow({"architecture_type": "router"}, [])
+    assert not design.feedback.fallback_used
+    workflow = design.to_workflow_design_payload()
+    assert workflow["tool_data_contract"] == budget_workflow["tool_data_contract"]
+    assert (
+        design.exports.schema["tool_data_contract"]
+        == budget_workflow["tool_data_contract"]
+    )
+    assert "tool_data_contract" in designer.llm.ainvoke.call_args.args[0][0].content
+
+    engineer = ToolchainEngineer.__new__(ToolchainEngineer)
+    engineer.registry = get_tool_registry().clone()
+    suggestions = [
+        {"tool_id": name, "purpose": "required fixture"}
+        for name in ("data_processor", "schema_validator")
+    ]
+    engineer.llm = SimpleNamespace(
+        ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps(suggestions)))
+    )
+    plan = await engineer.plan_tools(workflow, [])
+    assert {tool.tool_id for tool in plan.tools} == {
+        "data_processor",
+        "schema_validator",
+    }
+    assert '"monthly_income"' in engineer.llm.ainvoke.call_args.args[0][1].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution_path", ["deterministic_node", "tool_node"])
+async def test_composed_budget_graph_consumes_real_tool_results(
+    budget_workflow, planned_tools, execution_path
+):
+    """Exercise generated node/graph cells with two synthetic tools and a fake model."""
+    from langchain_core.messages import AIMessage
+
+    workflow = deepcopy(budget_workflow)
+    workflow["tool_data_contract"]["tools"][0]["execution_path"] = execution_path
+    workflow["tool_reachability"][0]["execution_path"] = execution_path
+    workflow["entry_point"] = "choose"
+    workflow["nodes"] = [
+        {"name": "choose", "purpose": "choose budget or other"},
+        *workflow["nodes"],
+        {"name": "result", "purpose": "consume validated result"},
+        {"name": "other", "purpose": "unselected branch"},
+    ]
+    workflow["state_schema"]["outcome"] = "string"
+    workflow["edges"] = [
+        {"from": "calculate", "to": "validate"},
+        {"from": "validate", "to": "result"},
+    ]
+    workflow["conditional_edges"] = [
+        {"from": "choose", "branches": {"budget": "calculate", "other": "other"}}
+    ]
+    workflow["terminal_nodes"] = ["result", "other"]
+    workflow["checkpointing"] = False
+    tools = [item.model_dump() for item in planned_tools]
+    assert not validate_tool_data_contract(
+        workflow["tool_data_contract"], workflow, tools
+    )[1]
+
+    sources = {
+        "data_processor": '''from langchain_core.tools import tool
+@tool
+def data_processor(income: float, expenses: float, savings: float) -> dict:
+    """Calculate the remaining balance."""
+    calls.append(("processor", {"income": income, "expenses": expenses, "savings": savings}))
+    if min(income, expenses, savings) < 0:
+        raise ValueError("negative amounts are invalid")
+    return {"monthly_income": income, "monthly_expenses": expenses, "monthly_savings": savings, "remaining": income - expenses - savings}
+''',
+        "schema_validator": '''from langchain_core.tools import tool
+@tool
+def schema_validator(total_income: float, total_expenses: float, total_savings: float, remaining: float) -> dict:
+    """Validate the calculated balance."""
+    calls.append(("validator", {"total_income": total_income, "total_expenses": total_expenses, "total_savings": total_savings, "remaining": remaining}))
+    return {"valid": remaining == total_income - total_expenses - total_savings}
+''',
+    }
+    composer = NotebookComposer()
+    composer._generate_tool_implementation = AsyncMock(
+        side_effect=lambda tool, **_: sources[tool["tool_id"]]
+    )
+    composer._create_pattern_node_cells = lambda *args, **kwargs: [
+        CellSpec(
+            cell_type="code",
+            section="nodes",
+            content="""
+def choose_node(state):
+    return {"route": state["route"]}
+def result_node(state):
+    return {"outcome": "accepted:" + str(state["remaining"]) if state["validated"] else "rejected"}
+def other_node(state):
+    return {"outcome": "other"}
+""",
+        )
+    ]
+    state_cells = composer._create_state_cells(workflow)
+    tool_cells = await composer._create_tool_cells(
+        tools, NotebookCompositionFeedback(), workflow
+    )
+    node_cells = await composer._create_node_cells(
+        workflow, NotebookCompositionFeedback(), tools
+    )
+    schema = composer._canonical_graph_schema(workflow)
+    graph_code = composer._generate_canonical_graph_code(workflow, schema)
+    from langgraph_system_generator.notebook.composer import (
+        NotebookComposer as NotebookFileComposer,
+    )
+    from langgraph_system_generator.qa.required_tools import RequiredToolContractRule
+    from langgraph_system_generator.qa.validators import NotebookValidationContext
+
+    all_cells = [
+        *state_cells,
+        *tool_cells,
+        *node_cells,
+        CellSpec(cell_type="code", section="graph", content=graph_code),
+    ]
+
+    def validate_cells(cells):
+        notebook = NotebookFileComposer().build_notebook(cells)
+        return RequiredToolContractRule().validate_candidate(
+            NotebookValidationContext.from_notebook("<fixture>", notebook),
+            expected_workflow=workflow,
+            planned_tools=tools,
+        )
+
+    report = validate_cells(all_cells)
+    assert report is not None and report.passed, report.evidence
+    assert report.evidence["scope"] == "static_structure"
+    for fragment in (
+        "TOOLS_BY_ID =",
+        "def validate_node(state: WorkflowState)",
+        'state["validated"]',
+        '"monthly_income": income',
+        'workflow.add_edge("calculate", "validate")',
+        'workflow.add_edge(START, "choose")',
+        'workflow.add_conditional_edges("choose", _route_from_choose_0, {"budget": "calculate", "other": "other"})',
+    ):
+        broken = [cell.model_copy(deep=True) for cell in all_cells]
+        matching = next(cell for cell in broken if fragment in cell.content)
+        matching.content = matching.content.replace(
+            fragment,
+            fragment.replace("TOOLS_BY_ID =", "OTHER_REGISTRY =")
+            .replace("def validate_node", "def replaced_node")
+            .replace('state["validated"]', "True")
+            .replace('"monthly_income": income', '"monthly_income": "bad"')
+            .replace('workflow.add_edge("calculate", "validate")', "# edge removed")
+            .replace('workflow.add_edge(START, "choose")', "# entry removed")
+            .replace(
+                'workflow.add_conditional_edges("choose", _route_from_choose_0, {"budget": "calculate", "other": "other"})',
+                "# branch removed",
+            ),
+            1,
+        )
+        failed = validate_cells(broken)
+        assert failed is not None and not failed.passed
+        assert failed.severity == "error"
+
+    from langgraph_system_generator.generator.nodes import (
+        package_outputs_node,
+        static_qa_node,
+    )
+    from langgraph_system_generator.generator.state import GenerationContextPack
+    from langgraph_system_generator.qa.outcomes import (
+        candidate_id,
+        derive_generation_outcome,
+    )
+    from langgraph_system_generator.qa.summary import build_tool_contract_summary
+
+    state = {
+        "generated_cells": all_cells,
+        "workflow_design": workflow,
+        "tools_plan": tools,
+    }
+    static = await static_qa_node(state)
+    stamped = next(
+        item
+        for item in static["qa_reports"]
+        if item.rule_id == "required_tool_data_contract"
+    )
+    assert stamped.passed and stamped.evidence["candidate_id"] == candidate_id(
+        all_cells
+    )
+    summary = build_tool_contract_summary(
+        tools,
+        {"schema": schema},
+        static["qa_reports"],
+        candidate_sha256=candidate_id(all_cells),
+    )
+    assert {item["tool_id"] for item in summary["executable_tools"]} == {
+        "data_processor",
+        "schema_validator",
+    }
+    assert (
+        summary["qa_evidence"]["required_tool_validation"]["scope"]
+        == "static_structure"
+    )
+    packaged = await package_outputs_node(
+        {
+            **state,
+            **static,
+            "graph_exports": {"schema": schema},
+            "constraints": [],
+            "architecture_type": "router",
+            "selected_patterns": {"primary": "router"},
+            "generation_context_pack": GenerationContextPack(),
+        }
+    )
+    manifest = packaged["artifacts_manifest"]
+    assert (
+        manifest["graph_exports"]["schema"]["tool_data_contract"]
+        == workflow["tool_data_contract"]
+    )
+    assert {
+        item["tool_id"]
+        for item in manifest["tool_contract_summary"]["executable_tools"]
+    } == {"data_processor", "schema_validator"}
+    stale = build_tool_contract_summary(
+        tools,
+        {"schema": schema},
+        static["qa_reports"],
+        candidate_sha256="different-candidate",
+    )
+    assert not stale["executable_tools"]
+    assert {item["validation"] for item in stale["unclassified_tools"]} == {
+        "unverified"
+    }
+    broken = [cell.model_copy(deep=True) for cell in all_cells]
+    graph_cell = next(
+        cell
+        for cell in broken
+        if 'workflow.add_edge("calculate", "validate")' in cell.content
+    )
+    graph_cell.content = graph_cell.content.replace(
+        'workflow.add_edge("calculate", "validate")', "# removed"
+    )
+    bad_static = await static_qa_node({**state, "generated_cells": broken})
+    bad_report = next(
+        item
+        for item in bad_static["qa_reports"]
+        if item.rule_id == "required_tool_data_contract"
+    )
+    assert not bad_report.passed and bad_report.severity == "error"
+    assert bad_report.evidence["candidate_id"] == candidate_id(broken)
+    outcome = derive_generation_outcome(
+        bad_static["qa_reports"],
+        candidate_sha256=candidate_id(broken),
+        pipeline="completed",
+        has_cells=True,
+    )
+    assert outcome.usability == "blocked"
+
+    calls = []
+    bindings = []
+
+    class FakeModel:
+        def bind_tools(self, selected):
+            bindings.append([tool.name for tool in selected])
+            self.selected = selected
+            return self
+
+        def invoke(self, messages):
+            arguments = json.loads(messages[0].content.split(": ", 1)[1])
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": self.selected[0].name, "args": arguments, "id": "call-1"}
+                ],
+            )
+
+    namespace = {"calls": calls, "make_llm": lambda: FakeModel()}
+    for cell in [*state_cells, *tool_cells, *node_cells]:
+        if cell.cell_type == "code":
+            exec(cell.content, namespace)  # noqa: S102 - trusted synthetic fixture only
+    exec(graph_code, namespace)  # noqa: S102 - trusted synthetic fixture only
+    compiled = namespace["graph"]
+    result = compiled.invoke(
+        {"route": "budget", "income": 3000, "expenses": 1000, "savings": 200}
+    )
+    assert result["remaining"] == 1800
+    assert result["validated"] is True
+    assert result["outcome"] == "accepted:1800.0"
+    assert calls == [
+        ("processor", {"income": 3000.0, "expenses": 1000.0, "savings": 200.0}),
+        (
+            "validator",
+            {
+                "total_income": 3000.0,
+                "total_expenses": 1000.0,
+                "total_savings": 200.0,
+                "remaining": 1800.0,
+            },
+        ),
+    ]
+    assert bindings == ([["data_processor"]] if execution_path == "tool_node" else [])
+    assert namespace["schema_validator"].invoke(
+        {
+            "total_income": 3000,
+            "total_expenses": 1000,
+            "total_savings": 200,
+            "remaining": 1700,
+        }
+    ) == {"valid": False}
+    calls.clear()
+    assert compiled.invoke({"route": "other"})["outcome"] == "other"
+    assert calls == []
+    with pytest.raises(ValueError, match="negative amounts"):
+        compiled.invoke(
+            {"route": "budget", "income": -1, "expenses": 1000, "savings": 200}
+        )
+    if execution_path == "tool_node":
+
+        class WrongModel(FakeModel):
+            def invoke(self, messages):
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": self.selected[0].name,
+                            "args": {"income": 1},
+                            "id": "bad-call",
+                        }
+                    ],
+                )
+
+        namespace["make_llm"] = lambda: WrongModel()
+        calls.clear()
+        with pytest.raises(ValueError, match="declared arguments"):
+            compiled.invoke(
+                {"route": "budget", "income": 3000, "expenses": 1000, "savings": 200}
+            )
+        assert calls == []

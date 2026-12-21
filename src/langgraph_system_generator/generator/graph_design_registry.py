@@ -698,6 +698,7 @@ def normalize_graph_design(
             conditional_edges=conditional_edges,
             command_routes=command_routes,
             tool_reachability=tool_reachability,
+            tool_data_contract=payload.get("tool_data_contract"),
             domain_terms=domain_terms,
             entry_point=str(payload.get("entry_point", "")).strip(),
             compiled_graph_variable=str(
@@ -1192,6 +1193,8 @@ def build_graph_exports(
             "warnings": warning_messages,
         },
     }
+    if result.tool_data_contract is not None:
+        schema["tool_data_contract"] = result.tool_data_contract
 
     return GraphExportBundle(mermaid="\n".join(mermaid_lines), schema=schema)
 

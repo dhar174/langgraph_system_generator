@@ -34,6 +34,7 @@ from langgraph_system_generator.qa.validators import (
     UndefinedNameRule,
     ValidatorRegistry,
 )
+from langgraph_system_generator.qa.required_tools import RequiredToolContractRule
 from langgraph_system_generator.utils.config import ModelConfig, settings
 
 
@@ -323,6 +324,7 @@ def build_default_validator_registry() -> ValidatorRegistry:
             CanonicalGraphContractRule(),
             StateReducerSemanticsRule(),
             ToolReachabilityRule(),
+            RequiredToolContractRule(),
             ChatbotNotebookContractRule(),
             DomainArchitectureAlignmentRule(),
             GeneratedLLMConfigRule(),

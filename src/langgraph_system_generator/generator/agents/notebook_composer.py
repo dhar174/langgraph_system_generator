@@ -30,6 +30,7 @@ from langgraph_system_generator.generator.notebook_composer_registry import (
 from langgraph_system_generator.generator.graph_design_registry import (
     normalize_graph_schema_payload,
 )
+from langgraph_system_generator.generator.tool_contract import validate_tool_data_contract
 from langgraph_system_generator.generator.tool_dependency_utils import (
     DependencyAccumulator,
     accumulate_tool_dependencies,
@@ -56,7 +57,11 @@ from langgraph_system_generator.patterns import (
     SubagentsPattern,
 )
 from langgraph_system_generator.patterns.utils import render_additional_fields
-from langgraph_system_generator.utils.error_handling import safe_exception_summary
+from langgraph_system_generator.notebook.required_tool_execution import (
+    RUNTIME_HELPER,
+    required_tool_node_code,
+)
+from langgraph_system_generator.utils.error_handling import GenerationError, safe_exception_summary
 from langgraph_system_generator.utils.config import ModelConfig, settings
 from langgraph_system_generator.utils.model_compatibility import (
     LUNA_MODEL,
@@ -621,6 +626,19 @@ class NotebookComposer:
         ):
             workflow_design["architecture_type"] = architecture["architecture_type"]
 
+        contract, contract_issues = validate_tool_data_contract(
+            workflow_design.get("tool_data_contract"), workflow_design, tools
+        )
+        blocking = [issue for issue in contract_issues if issue.severity == "error"]
+        if blocking:
+            raise GenerationError(
+                "The required tool data contract could not be composed.",
+                code="required_tool_contract_invalid",
+                phase="notebook_composition",
+                details={"issues": [issue.model_dump(exclude_none=True) for issue in blocking]},
+                status_code=422,
+            )
+
         feedback = NotebookCompositionFeedback(
             resolved_model=self.model_config.model,
             resolved_api_base=None,
@@ -1128,6 +1146,19 @@ class WorkflowState(MessagesState):
     \"\"\"
 {fields if fields else "    pass"}"""
 
+        raw_contract = workflow_design.get("tool_data_contract")
+        if isinstance(raw_contract, dict) and any(isinstance(item, dict) and item.get("required") is True for item in raw_contract.get("tools", [])):
+            from langgraph_system_generator.generator.tool_contract import ToolDataContract
+
+            contract = ToolDataContract.model_validate(raw_contract)
+            if any(tool.required for tool in contract.tools):
+                field_types = {"string": "str", "number": "float", "integer": "int", "boolean": "bool", "object": "dict", "array": "list"}
+                for name, kind in contract.state_fields.items():
+                    state_content = re.sub(
+                        rf"(?m)^(    {re.escape(name)}): [^\n#]+",
+                        rf"\1: {field_types[kind]} ", state_content,
+                    )
+
         return [
             CellSpec(
                 cell_type="markdown",
@@ -1321,6 +1352,12 @@ class WorkflowState(MessagesState):
         executable_tool_ids = (
             self._executable_tool_ids(workflow_design) if split_by_contract else set()
         )
+        contract_payload = (workflow_design or {}).get("tool_data_contract") or {}
+        required_specs = {
+            item.get("tool_id"): item for item in contract_payload.get("tools", [])
+            if isinstance(item, dict) and item.get("required") is True
+        } if isinstance(contract_payload, dict) else {}
+        executable_tool_ids.update(required_specs)
         executable_tools: list[Dict[str, Any]] = []
         utility_tools: list[Dict[str, Any]] = []
         for tool in tools:
@@ -1339,7 +1376,7 @@ class WorkflowState(MessagesState):
             intent_context = (workflow_design or {}).get("_generation_intent")
             intent_kwargs = {"intent_context": intent_context} if intent_context else {}
             tool_code = await self._generate_tool_implementation(
-                tool,
+                {**tool, "required_data_contract": required_specs.get(tool.get("tool_id"))},
                 feedback=tool_feedback,
                 **intent_kwargs,
             )
@@ -1362,6 +1399,17 @@ class WorkflowState(MessagesState):
             tool_function_names.append(
                 self._tool_function_name(tool_code, "unknown_tool")
             )
+        id_to_function = {
+            str(tool.get("tool_id")): name
+            for tool, name in zip(executable_tools, tool_function_names)
+            if tool.get("tool_id") and name
+        }
+        required_names = [id_to_function.get(tool_id) for tool_id in required_specs]
+        if required_specs and (None in required_names or len(set(required_names)) != len(required_names)):
+            raise GenerationError(
+                "Required tools do not have distinct generated implementations.",
+                code="required_tool_binding_invalid", phase="notebook_composition", status_code=422,
+            )
         for tool_code, tool_feedback in utility_results:
             self._merge_feedback(feedback, tool_feedback)
             cells.append(CellSpec(cell_type="code", content=tool_code, section="tools"))
@@ -1375,6 +1423,7 @@ class WorkflowState(MessagesState):
 
 TOOLS = [{tools_list}]
 TOOLS_BY_NAME = {{tool.name: tool for tool in TOOLS}}
+TOOLS_BY_ID = {{{', '.join(f'{tool_id!r}: {name}' for tool_id, name in id_to_function.items())}}}
 tool_node = ToolNode(TOOLS, handle_tool_errors=True)"""
             cells.append(
                 CellSpec(cell_type="code", content=registry_code, section="tools")
@@ -1436,6 +1485,9 @@ Purpose: {tool_purpose}
 Category: {tool_category}
 Configuration: {tool_config}
 Intake intent (advisory): {intent_context or "not available"}
+
+Required data contract (if present, use these exact input argument names and output object fields):
+{json.dumps(tool.get("required_data_contract"), sort_keys=True)}
 
 Generate the complete Python function implementation."""
             )
@@ -1724,6 +1776,18 @@ Generate the complete Python function implementation."""
                     CellSpec(cell_type="code", content=node_code, section="nodes")
                 )
 
+        raw_contract = workflow_design.get("tool_data_contract")
+        if isinstance(raw_contract, dict) and any(isinstance(item, dict) and item.get("required") is True for item in raw_contract.get("tools", [])):
+            from langgraph_system_generator.generator.tool_contract import ToolDataContract
+
+            contract = ToolDataContract.model_validate(raw_contract)
+            required = [tool for tool in contract.tools if tool.required]
+            if required:
+                cells.append(CellSpec(cell_type="code", content=RUNTIME_HELPER, section="nodes"))
+                for tool in required:
+                    cells.append(CellSpec(
+                        cell_type="code", content=required_tool_node_code(contract, tool.tool_id), section="nodes"
+                    ))
         return cells
 
     async def _generate_node_implementation(
@@ -2875,6 +2939,8 @@ def {identifier}_node(state: WorkflowState) -> dict:
         schema.setdefault(
             "tool_reachability", workflow_design.get("tool_reachability", [])
         )
+        if workflow_design.get("tool_data_contract") is not None:
+            schema.setdefault("tool_data_contract", workflow_design["tool_data_contract"])
         schema.setdefault("domain_terms", workflow_design.get("domain_terms", []))
         schema.setdefault(
             "compiled_graph_variable",

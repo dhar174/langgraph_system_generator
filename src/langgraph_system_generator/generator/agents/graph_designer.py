@@ -119,6 +119,15 @@ class GraphDesigner:
                 "For generated tool execution paths, prefer ToolNode for custom StateGraph workflows. "
                 "When a prebuilt agent loop is the better fit, prefer langchain.agents.create_agent; "
                 "treat langgraph.prebuilt.create_react_agent as legacy compatibility, not the default for new designs.\n\n"
+                "When a tool and its dataflow are explicitly mandatory, add tool_data_contract. "
+                "Otherwise omit it. It must have schema_version 1, state_fields mapping exact state "
+                "field names to string|number|integer|boolean|object|array, tools entries with "
+                "tool_id, node, execution_path (deterministic_node or tool_node), required (boolean), "
+                "inputs and outputs mapping exact field names to those types, and mappings. "
+                "Each mapping has from and to endpoints {kind: state|tool, field, tool_id for a tool}; "
+                "tool-to-tool mappings additionally declare state_field for the intermediate value. "
+                "Explicitly map every required input and output, do not guess aliases, and use the "
+                "same tool ids, nodes and paths in tool_reachability.\n\n"
                 "Return a JSON object with this structure:\n"
                 "{\n"
                 '  "state_schema": {"field_name": "description"},\n'
@@ -171,6 +180,7 @@ class GraphDesigner:
 
         live_issues = []
         fallback_reason: str | None = None
+        payload: Any = None
 
         try:
             response = await self.llm.ainvoke([design_prompt, user_message])
@@ -184,6 +194,16 @@ class GraphDesigner:
                 )
             live_issues = validate_graph_design(live_result, registration)
             if self._has_blocking_issues(live_issues):
+                raw_contract = live_result.tool_data_contract
+                if isinstance(raw_contract, dict) and any(isinstance(tool, dict) and tool.get("required") is True for tool in raw_contract.get("tools", [])):
+                    raise GenerationError(
+                        "The graph containing an explicit tool contract is invalid.",
+                        code="required_tool_graph_invalid",
+                        phase="graph_design",
+                        hint="Correct the graph before planning its explicit tool contract.",
+                        details={"issues": [issue.model_dump() for issue in live_issues]},
+                        status_code=422,
+                    )
                 fallback_reason = "Live graph design validation failed."
                 logger.warning(
                     "Graph design validation failed for %s: %s",
@@ -205,6 +225,12 @@ class GraphDesigner:
                 validation_issues=live_issues,
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:
+            raw_contract = payload.get("tool_data_contract") if isinstance(payload, dict) else None
+            if isinstance(raw_contract, dict) and any(isinstance(tool, dict) and tool.get("required") is True for tool in raw_contract.get("tools", [])):
+                raise GenerationError(
+                    "The graph containing an explicit required tool contract could not be parsed.",
+                    code="required_tool_graph_invalid", phase="graph_design", status_code=422,
+                ) from exc
             fallback_reason = (
                 f"Graph design parsing failed: {safe_exception_summary(exc)}"
             )

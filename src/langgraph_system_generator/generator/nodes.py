@@ -1043,6 +1043,8 @@ async def tooling_plan_node(state: GeneratorState) -> Dict[str, Any]:
     """
     workflow_design = state.get("workflow_design") or {}
     if is_operation_router(workflow_design):
+        if workflow_design.get("tool_data_contract") is not None:
+            ToolchainEngineer._planning_result(workflow_design, [], ToolPlanningFeedback())
         return {"tools_plan": [], "tool_planning_feedback": ToolPlanningFeedback()}
     engineer = ToolchainEngineer(model_config=_resolve_model_config(state))
     planning_kwargs = {}
@@ -1166,6 +1168,19 @@ async def static_qa_node(state: GeneratorState) -> Dict[str, Any]:
         validator.validate_notebook,
         notebook,
     )
+    workflow_design = state.get("workflow_design") or {}
+    if workflow_design.get("tool_data_contract") is not None:
+        from langgraph_system_generator.qa.required_tools import RequiredToolContractRule
+        from langgraph_system_generator.qa.validators import NotebookValidationContext
+
+        report = RequiredToolContractRule().validate_candidate(
+            NotebookValidationContext.from_notebook("<memory>", notebook),
+            expected_workflow=workflow_design,
+            planned_tools=state.get("tools_plan") or [],
+        )
+        reports = [item for item in reports if item.rule_id != "required_tool_data_contract"]
+        if report is not None:
+            reports.append(report)
     if any(not r.passed for r in reports):
         logger.info("Validation failed for generated in-memory notebook.")
 
@@ -1503,6 +1518,8 @@ async def package_outputs_node(state: GeneratorState) -> Dict[str, Any]:
             tools_plan,
             graph_exports,
             qa_reports,
+            candidate_sha256=candidate_id(cells),
+            required_contract=(state.get("workflow_design") or {}).get("tool_data_contract"),
         ),
         "generation_context_pack": project_context_pack(
             generation_context_pack or _build_generation_context_pack(state)

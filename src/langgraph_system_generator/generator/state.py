@@ -465,6 +465,10 @@ class GraphDesignResult(BaseModel):
         default_factory=list,
         description="Tool reachability metadata used by notebook rendering and QA.",
     )
+    tool_data_contract: Any = Field(
+        default=None,
+        description="Optional explicit versioned required-tool dataflow contract; validated during tool planning.",
+    )
     domain_terms: List[str] = Field(
         default_factory=list,
         description="Request-specific domain terms carried through graph/prose/code exports.",
@@ -490,7 +494,7 @@ class GraphDesignResult(BaseModel):
     def to_workflow_design_payload(self) -> Dict[str, Any]:
         """Return the backward-compatible workflow_design payload."""
 
-        return {
+        payload = {
             "architecture_type": self.architecture_type,
             "state_schema": dict(self.state_schema),
             "nodes": [
@@ -511,6 +515,9 @@ class GraphDesignResult(BaseModel):
             "checkpointing": self.checkpointing,
             "graph_exports": self.exports.model_dump(by_alias=True),
         }
+        if self.tool_data_contract is not None:
+            payload["tool_data_contract"] = self.tool_data_contract
+        return payload
 
 
 ToolStatus = Literal["ready", "fallback", "unsupported"]
