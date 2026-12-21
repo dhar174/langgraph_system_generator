@@ -210,6 +210,10 @@ def test_generation_controls_do_not_leak_into_notebook_runtime(
     assert received["use_responses_api"] is True
     assert received.get("reasoning") == expected_reasoning
     assert "temperature" not in received and "max_tokens" not in received
+    received.clear()
+    namespace["make_llm"](model="gpt-4o-mini", temperature=0)
+    assert received["model"] == "gpt-4o-mini" and received["temperature"] == 0
+    assert "reasoning" not in received and "use_responses_api" not in received
 
 
 def test_notebook_composer_registry_includes_builtin_architectures():

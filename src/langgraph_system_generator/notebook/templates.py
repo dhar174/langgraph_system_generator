@@ -89,6 +89,8 @@ def runtime_model_options_source() -> str:
         _OPENAI_REASONING_PROFILES = {profiles!r}
 
         def _runtime_model_options(model, *, first_party, reasoning_effort, temperature):
+            if reasoning_effort is None and model == MODEL:
+                reasoning_effort = REASONING_EFFORT
             profile = _OPENAI_REASONING_PROFILES.get(model) if first_party else None
             if reasoning_effort is not None and (profile is None or reasoning_effort not in profile[0]):
                 raise ValueError("The runtime reasoning effort is unsupported for this model and endpoint.")
@@ -122,7 +124,7 @@ def configuration_cell(model: str = DEFAULT_MODEL) -> List[CellSpec]:
 
         def make_llm(
             *, model: str = MODEL, temperature: float = 0.0,
-            reasoning_effort: str | None = REASONING_EFFORT,
+            reasoning_effort: str | None = None,
         ):
             '''Create a ChatOpenAI client with model-specific API settings.'''
             kwargs = _runtime_model_options(

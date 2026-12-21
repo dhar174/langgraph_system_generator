@@ -1042,7 +1042,7 @@ else:
                 "    model: str = MODEL,",
                 "    temperature: float = TEMPERATURE,",
                 "    max_tokens: int | None = MAX_TOKENS,",
-                "    reasoning_effort: str | None = REASONING_EFFORT,",
+                "    reasoning_effort: str | None = None,",
                 "):",
                 '    """Construct a ChatOpenAI client from notebook-level settings."""',
                 "    kwargs = _runtime_model_options(",
