@@ -467,6 +467,81 @@ def test_model_facts_are_grounded_and_credential_claims_need_runtime_evidence():
     assert not_required.runtime_credential_need.status == "unknown"
 
 
+@pytest.mark.parametrize(
+    ("first", "first_value", "later", "later_value"),
+    [
+        (
+            "The notebook runtime requires credentials.",
+            "required",
+            "The notebook runtime has no credentials.",
+            "not_required",
+        ),
+        (
+            "The notebook runtime has no credentials.",
+            "not_required",
+            "The notebook runtime requires credentials.",
+            "required",
+        ),
+    ],
+)
+def test_later_user_credential_need_supersedes_earlier_model_fact(
+    first, first_value, later, later_value
+):
+    turns = [
+        {"role": "user", "content": first},
+        {"role": "assistant", "content": "Please refine."},
+        {"role": "user", "content": later},
+    ]
+    payload = {"runtime_credential_need": fact(first_value, turn=1)}
+    result = normalize_generation_intent("", turns, payload=payload)
+    assert result.runtime_credential_need.value == later_value
+    assert result.runtime_credential_need.status == "explicit"
+    assert result.runtime_credential_need.source.role == "user"
+    assert result.runtime_credential_need.source.turn == 3
+
+
+def test_summary_credential_need_does_not_override_a_real_user_fact():
+    turns = [{"role": "user", "content": "The notebook runtime requires credentials."}]
+    payload = {"runtime_credential_need": fact("required", turn=1)}
+    result = normalize_generation_intent(
+        "Create a credential-free notebook.", turns, payload=payload
+    )
+    assert result.runtime_credential_need.value == "required"
+    assert result.runtime_credential_need.source.role == "user"
+    assert result.runtime_credential_need.source.turn == 1
+
+
+def test_user_credential_reversal_supersedes_model_summary_provenance():
+    turns = [{"role": "user", "content": "The notebook runtime requires credentials."}]
+    payload = {
+        "runtime_credential_need": fact(
+            "not_required", role="request_summary", turn=2, status="assumed"
+        )
+    }
+    result = normalize_generation_intent(
+        "Create a credential-free notebook.", turns, payload=payload
+    )
+    assert result.runtime_credential_need.value == "required"
+    assert result.runtime_credential_need.status == "explicit"
+    assert result.runtime_credential_need.source.role == "user"
+    assert result.runtime_credential_need.source.turn == 1
+
+
+def test_unchanged_summary_credential_provenance_is_preserved():
+    turns = [{"role": "user", "content": "Use local CSV files."}]
+    payload = {
+        "runtime_credential_need": fact(
+            "not_required", role="request_summary", turn=2, status="assumed"
+        )
+    }
+    result = normalize_generation_intent(
+        "Create a credential-free notebook.", turns, payload=payload
+    )
+    assert result.runtime_credential_need.value == "not_required"
+    assert result.runtime_credential_need.source.role == "request_summary"
+    assert result.runtime_credential_need.source.turn == 2
+
+
 def test_unknown_objective_cannot_prove_a_runtime_kind():
     payload = {
         "runtime_kind": "notebook_authoring",

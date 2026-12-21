@@ -391,6 +391,22 @@ def _merge_model_intent(
             not current or current.get("status") in {"unknown", "unavailable"}
         ):
             data[field] = candidate
+    # Only a later, explicit user reversal supersedes an already-grounded model
+    # credential fact. A request summary never outranks a real user turn.
+    current_credential = data.get("runtime_credential_need") or {}
+    candidate_credential = fallback.get("runtime_credential_need") or {}
+    current_source = current_credential.get("source") or {}
+    candidate_source = candidate_credential.get("source") or {}
+    if (
+        candidate_credential.get("status") == "explicit"
+        and candidate_source.get("role") == "user"
+        and candidate_credential.get("value") != current_credential.get("value")
+        and (
+            current_source.get("role") != "user"
+            or candidate_source.get("turn", 0) > current_source.get("turn", 0)
+        )
+    ):
+        data["runtime_credential_need"] = candidate_credential
     objective = data.get("application_objective") or {}
     source = objective.get("source") or {}
     fallback_objective = fallback.get("application_objective") or {}
