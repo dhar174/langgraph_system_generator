@@ -402,7 +402,7 @@ async def test_composed_budget_graph_consumes_real_tool_results(
     budget_workflow, planned_tools, execution_path, malformed_optional
 ):
     """Exercise generated node/graph cells with two synthetic tools and a fake model."""
-    from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage, HumanMessage
 
     workflow = deepcopy(budget_workflow)
     workflow["tool_data_contract"]["tools"][0]["execution_path"] = execution_path
@@ -427,20 +427,22 @@ async def test_composed_budget_graph_consumes_real_tool_results(
         )
     workflow["entry_point"] = "choose"
     workflow["nodes"] = [
-        {"name": "choose", "purpose": "choose budget or other"},
+        {"name": "choose", "role": "router", "purpose": "choose budget or other"},
         *workflow["nodes"],
         {"name": "result", "purpose": "consume validated result"},
         {"name": "other", "purpose": "unselected branch"},
+        {"name": "terminal", "role": "terminal", "purpose": "finish"},
     ]
-    workflow["state_schema"]["outcome"] = "string"
     workflow["edges"] = [
         {"from": "calculate", "to": "validate"},
         {"from": "validate", "to": "result"},
+        {"from": "result", "to": "terminal"},
+        {"from": "other", "to": "terminal"},
     ]
     workflow["conditional_edges"] = [
         {"from": "choose", "branches": {"budget": "calculate", "other": "other"}}
     ]
-    workflow["terminal_nodes"] = ["result", "other"]
+    workflow["terminal_nodes"] = ["terminal"]
     workflow["checkpointing"] = False
     tools = [item.model_dump() for item in planned_tools]
     planning_feedback = ToolPlanningFeedback()
@@ -452,16 +454,30 @@ async def test_composed_budget_graph_consumes_real_tool_results(
 @tool
 def data_processor(income: float, expenses: float, savings: float) -> dict:
     """Calculate the remaining balance."""
-    calls.append(("processor", {"income": income, "expenses": expenses, "savings": savings}))
+    calls.append(
+        ("processor", {"income": income, "expenses": expenses, "savings": savings})
+    )
     if min(income, expenses, savings) < 0:
         raise ValueError("negative amounts are invalid")
-    return {"monthly_income": income, "monthly_expenses": expenses, "monthly_savings": savings, "remaining": income - expenses - savings}
+    return {
+        "monthly_income": income,
+        "monthly_expenses": expenses,
+        "monthly_savings": savings,
+        "remaining": income - expenses - savings,
+    }
 ''',
         "schema_validator": '''from langchain_core.tools import tool
 @tool
-def schema_validator(total_income: float, total_expenses: float, total_savings: float, remaining: float) -> dict:
+def schema_validator(
+    total_income: float, total_expenses: float, total_savings: float, remaining: float
+) -> dict:
     """Validate the calculated balance."""
-    calls.append(("validator", {"total_income": total_income, "total_expenses": total_expenses, "total_savings": total_savings, "remaining": remaining}))
+    calls.append(("validator", {
+        "total_income": total_income,
+        "total_expenses": total_expenses,
+        "total_savings": total_savings,
+        "remaining": remaining,
+    }))
     return {"valid": remaining == total_income - total_expenses - total_savings}
 ''',
     }
@@ -469,20 +485,32 @@ def schema_validator(total_income: float, total_expenses: float, total_savings: 
     composer._generate_tool_implementation = AsyncMock(
         side_effect=lambda tool, **_: sources[tool["tool_id"]]
     )
-    composer._create_pattern_node_cells = lambda *args, **kwargs: [
-        CellSpec(
-            cell_type="code",
-            section="nodes",
-            content="""
-def choose_node(state):
-    return {"route": state["route"]}
+    create_pattern_nodes = composer._create_pattern_node_cells
+
+    def with_budget_presenter(*args, **kwargs):
+        cells = create_pattern_nodes(*args, **kwargs)
+        return [
+            cell
+            if not any(
+                line.startswith("def result_node(")
+                for line in cell.content.splitlines()
+            )
+            else cell.model_copy(
+                update={
+                    "content": """
 def result_node(state):
-    return {"outcome": "accepted:" + str(state["remaining"]) if state["validated"] else "rejected"}
-def other_node(state):
-    return {"outcome": "other"}
-""",
+    return {
+        "final_output": (
+            "accepted:" + str(state["remaining"]) if state["validated"] else "rejected"
         )
-    ]
+    }
+"""
+                }
+            )
+            for cell in cells
+        ]
+
+    composer._create_pattern_node_cells = with_budget_presenter
     state_cells = composer._create_state_cells(workflow)
     tool_cells = await composer._create_tool_cells(
         tools, NotebookCompositionFeedback(), workflow
@@ -516,6 +544,10 @@ def other_node(state):
     report = validate_cells(all_cells)
     assert report is not None and report.passed, report.evidence
     assert report.evidence["scope"] == "static_structure"
+    branch_statement = (
+        'workflow.add_conditional_edges("choose", _route_from_choose_0, '
+        '{"budget": "calculate", "other": "other"})'
+    )
     for fragment in (
         "TOOLS_BY_ID =",
         "def validate_node(state: WorkflowState)",
@@ -523,10 +555,10 @@ def other_node(state):
         '"monthly_income": income',
         'workflow.add_edge("calculate", "validate")',
         'workflow.add_edge(START, "choose")',
-        'workflow.add_conditional_edges("choose", _route_from_choose_0, {"budget": "calculate", "other": "other"})',
+        branch_statement,
     ):
         broken = [cell.model_copy(deep=True) for cell in all_cells]
-        matching = next(cell for cell in broken if fragment in cell.content)
+        matching = next(cell for cell in reversed(broken) if fragment in cell.content)
         matching.content = matching.content.replace(
             fragment,
             fragment.replace("TOOLS_BY_ID =", "OTHER_REGISTRY =")
@@ -536,13 +568,13 @@ def other_node(state):
             .replace('workflow.add_edge("calculate", "validate")', "# edge removed")
             .replace('workflow.add_edge(START, "choose")', "# entry removed")
             .replace(
-                'workflow.add_conditional_edges("choose", _route_from_choose_0, {"budget": "calculate", "other": "other"})',
+                branch_statement,
                 "# branch removed",
             ),
             1,
         )
         failed = validate_cells(broken)
-        assert failed is not None and not failed.passed
+        assert failed is not None and not failed.passed, fragment
         assert failed.severity == "error"
 
     from langgraph_system_generator.generator.nodes import (
@@ -643,12 +675,26 @@ def other_node(state):
     bindings = []
 
     class FakeModel:
+        selected = ()
+
+        def with_structured_output(self, schema):
+            return SimpleNamespace(
+                invoke=lambda messages: schema(
+                    route="budget"
+                    if "show my budget" in messages[-1].content
+                    else "other",
+                    reasoning="fixture branch",
+                )
+            )
+
         def bind_tools(self, selected):
             bindings.append([tool.name for tool in selected])
             self.selected = selected
             return self
 
         def invoke(self, messages):
+            if not self.selected:
+                return AIMessage(content="other")
             arguments = json.loads(messages[0].content.split(": ", 1)[1])
             return AIMessage(
                 content="",
@@ -657,18 +703,23 @@ def other_node(state):
                 ],
             )
 
-    namespace = {"calls": calls, "make_llm": lambda: FakeModel()}
+    namespace = {"calls": calls, "make_llm": lambda **_: FakeModel()}
     for cell in [*state_cells, *tool_cells, *node_cells]:
         if cell.cell_type == "code":
             exec(cell.content, namespace)  # noqa: S102 - trusted synthetic fixture only
     exec(graph_code, namespace)  # noqa: S102 - trusted synthetic fixture only
     compiled = namespace["graph"]
     result = compiled.invoke(
-        {"route": "budget", "income": 3000, "expenses": 1000, "savings": 200}
+        {
+            "messages": [HumanMessage(content="show my budget")],
+            "income": 3000,
+            "expenses": 1000,
+            "savings": 200,
+        }
     )
     assert result["remaining"] == 1800
     assert result["validated"] is True
-    assert result["outcome"] == "accepted:1800.0"
+    assert result["final_output"] == "accepted:1800.0"
     assert calls == [
         ("processor", {"income": 3000.0, "expenses": 1000.0, "savings": 200.0}),
         (
@@ -691,11 +742,19 @@ def other_node(state):
         }
     ) == {"valid": False}
     calls.clear()
-    assert compiled.invoke({"route": "other"})["outcome"] == "other"
+    assert (
+        compiled.invoke({"messages": [HumanMessage(content="other")]})["final_output"]
+        == "other"
+    )
     assert calls == []
     with pytest.raises(ValueError, match="negative amounts"):
         compiled.invoke(
-            {"route": "budget", "income": -1, "expenses": 1000, "savings": 200}
+            {
+                "messages": [HumanMessage(content="show my budget")],
+                "income": -1,
+                "expenses": 1000,
+                "savings": 200,
+            }
         )
     if execution_path == "tool_node":
 
@@ -712,10 +771,15 @@ def other_node(state):
                     ],
                 )
 
-        namespace["make_llm"] = lambda: WrongModel()
+        namespace["make_llm"] = lambda **_: WrongModel()
         calls.clear()
         with pytest.raises(ValueError, match="declared arguments"):
             compiled.invoke(
-                {"route": "budget", "income": 3000, "expenses": 1000, "savings": 200}
+                {
+                    "messages": [HumanMessage(content="show my budget")],
+                    "income": 3000,
+                    "expenses": 1000,
+                    "savings": 200,
+                }
             )
         assert calls == []
