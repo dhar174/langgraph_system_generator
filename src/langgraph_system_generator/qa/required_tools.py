@@ -162,6 +162,56 @@ def _registered_handler_proven(
     )
 
 
+def _scalar_route_matches(function: ast.FunctionDef, path_map: ast.AST) -> bool:
+    """Recognize generated callbacks that return a path label or raise."""
+    keys = path_map.keys if isinstance(path_map, ast.Dict) else path_map.elts
+    if not all(
+        isinstance(key, ast.Constant) and isinstance(key.value, str) for key in keys
+    ):
+        return False
+    body = function.body
+    if function.decorator_list or not body:
+        return False
+    fallback = body[-1]
+    if isinstance(fallback, ast.Return):
+        if not (
+            isinstance(fallback.value, ast.Constant)
+            and fallback.value.value in {key.value for key in keys}
+        ):
+            return False
+    elif ast.dump(fallback) != ast.dump(
+        ast.parse(
+            'raise ValueError("No valid route and no declared fallback or END route.")'
+        ).body[0]
+    ):
+        return False
+    if len(body) == 1:
+        return isinstance(fallback, ast.Return)
+
+    prefix = f"path_map = {ast.unparse(path_map)}\n"
+    decision = (
+        'value = state.get("route")\n'
+        "if isinstance(value, str) and value in path_map:\n"
+        "    return value\n"
+    )
+    loop = body[1]
+    if isinstance(loop, ast.For) and isinstance(loop.iter, ast.Tuple):
+        if not all(
+            isinstance(field, ast.Constant) and isinstance(field.value, str)
+            for field in loop.iter.elts
+        ):
+            return False
+        decision = (
+            f"for field_name in {ast.unparse(loop.iter)}:\n"
+            "    value = state.get(field_name)\n"
+            "    if value in path_map:\n"
+            "        return value\n"
+        )
+    return [ast.dump(item) for item in body[:-1]] == [
+        ast.dump(item) for item in ast.parse(prefix + decision).body
+    ]
+
+
 def _producer_corridor_preserves_state(
     graph: Mapping[str, Any],
     producer: str,
@@ -476,7 +526,13 @@ class RequiredToolContractRule(QAValidationRule):
         )
         registrations: dict[str, list[tuple[int, str]]] = {}
         actual_edges: list[tuple[int, str, str]] = []
-        unresolved_edges: list[tuple[int, str]] = []
+        unresolved_edges: set[str] = set()
+        conditional_sources = {
+            item.get("from", item.get("source"))
+            for item in workflow.get("conditional_edges", [])
+            if isinstance(item, Mapping)
+        }
+        emitted_conditional_sources: set[str] = set()
         edge_methods = {
             "add_edge",
             "add_conditional_edges",
@@ -517,7 +573,7 @@ class RequiredToolContractRule(QAValidationRule):
                         isinstance(statement, ast.Expr) and statement.value is nested
                     )
                 ):
-                    unresolved_edges.append((index, nested.func.attr))
+                    unresolved_edges.add(nested.func.attr)
             if isinstance(statement, ast.Assign) and isinstance(
                 statement.value, ast.Call
             ):
@@ -561,7 +617,7 @@ class RequiredToolContractRule(QAValidationRule):
                         "add_edge",
                         "add_conditional_edges",
                     }:
-                        unresolved_edges.append((index, call.func.attr))
+                        unresolved_edges.add(call.func.attr)
                     if call.func.attr == "add_edge":
                         source_arg = argument(call, 0, "start_key")
                         target_arg = argument(call, 1, "end_key")
@@ -584,7 +640,7 @@ class RequiredToolContractRule(QAValidationRule):
                             or any(source is None for source in sources)
                             or target is None
                         ):
-                            unresolved_edges.append((index, call.func.attr))
+                            unresolved_edges.add(call.func.attr)
                         else:
                             actual_edges.extend(
                                 (index, source, target) for source in sources
@@ -610,12 +666,29 @@ class RequiredToolContractRule(QAValidationRule):
                                 for item in call.keywords
                             )
                             or source is None
-                            or path_arg is None
+                            or source not in conditional_sources
+                            or source in emitted_conditional_sources
+                            or not isinstance(path_arg, ast.Name)
                             or not targets
                             or any(target is None for target in targets)
                         ):
-                            unresolved_edges.append((index, call.func.attr))
+                            unresolved_edges.add(call.func.attr)
                         else:
+                            callbacks = functions.get(path_arg.id, [])
+                            if not callbacks:
+                                unresolved_edges.add(call.func.attr)
+                                continue
+                            definition, callback = callbacks[-1]
+                            if (
+                                definition >= index
+                                or _rebound_before_registration(
+                                    statements, path_arg.id, definition, index
+                                )
+                                or not _scalar_route_matches(callback, path_map)
+                            ):
+                                unresolved_edges.add(call.func.attr)
+                                continue
+                            emitted_conditional_sources.add(source)
                             actual_edges.extend(
                                 (index, source, target) for target in targets
                             )
@@ -635,9 +708,11 @@ class RequiredToolContractRule(QAValidationRule):
         }
         graph_start = graph_builds[0] if graph_builds else -1
         graph_end = compiled[0] if compiled else -1
-        for index, method in unresolved_edges:
-            if graph_start < index < graph_end:
-                issues.append({"code": "unproven_emitted_edges", "method": method})
+        # A helper can be defined anywhere and called before compilation.
+        issues.extend(
+            {"code": "unproven_emitted_edges", "method": method}
+            for method in sorted(unresolved_edges)
+        )
 
         for tool in required:
             function_name = bindings.get(tool.tool_id)

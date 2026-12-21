@@ -680,11 +680,19 @@ def schema_validator(
                 'workflow.add_conditional_edges("terminal", lambda state: "other", '
                 'path_map={"other": "other"})'
             ),
-            "unproven_state_consumer",
+            "unproven_emitted_edges",
         ),
         (
             'workflow.add_conditional_edges("terminal", lambda state: "other", ["other"])',
-            "unproven_state_consumer",
+            "unproven_emitted_edges",
+        ),
+        (
+            'workflow.add_conditional_edges("terminal", lambda state: Send("other", state), {"done": END})',
+            "unproven_emitted_edges",
+        ),
+        (
+            'workflow.add_conditional_edges("choose", _route_from_choose_0, {"budget": "calculate", "other": "other"})',
+            "unproven_emitted_edges",
         ),
         (
             'workflow.add_edge("terminal", unknown_destination)',
@@ -705,6 +713,36 @@ def schema_validator(
         assert failed is not None and not failed.passed, extra_edge
         assert failed.severity == "error"
         assert expected_code in {item["code"] for item in failed.evidence["issues"]}
+
+    broken = [cell.model_copy(deep=True) for cell in all_cells]
+    graph_cell = next(cell for cell in broken if compile_call in cell.content)
+    graph_cell.content = (
+        "def add_late_route():\n"
+        '    workflow.add_conditional_edges("terminal", lambda state: "other")\n\n'
+        + graph_cell.content.replace(
+            compile_call, f"add_late_route()\n{compile_call}", 1
+        )
+    )
+    failed = validate_cells(broken)
+    assert failed is not None and not failed.passed
+    assert {
+        "code": "unproven_emitted_edges",
+        "method": "add_conditional_edges",
+    } in failed.evidence["issues"]
+
+    broken = [cell.model_copy(deep=True) for cell in all_cells]
+    graph_cell = next(
+        cell for cell in broken if "def _route_from_choose_0(" in cell.content
+    )
+    graph_cell.content = graph_cell.content.replace(
+        "        return value", '        return Send("result", state)', 1
+    )
+    failed = validate_cells(broken)
+    assert failed is not None and not failed.passed
+    assert {
+        "code": "unproven_emitted_edges",
+        "method": "add_conditional_edges",
+    } in failed.evidence["issues"]
 
     for fragment in (
         "TOOLS_BY_ID =",
@@ -813,8 +851,8 @@ def schema_validator(
             )
     for original, replacement in (
         (
-            branch_statement,
-            branch_statement.replace('"other": "other"', '"other": "result"'),
+            '{"budget": "calculate", "other": "other"}',
+            '{"budget": "calculate", "other": "result"}',
         ),
         (
             'workflow.add_edge("terminal", END)',
@@ -823,7 +861,7 @@ def schema_validator(
     ):
         broken = [cell.model_copy(deep=True) for cell in all_cells]
         graph_cell = next(cell for cell in broken if original in cell.content)
-        graph_cell.content = graph_cell.content.replace(original, replacement, 1)
+        graph_cell.content = graph_cell.content.replace(original, replacement)
         failed = validate_cells(broken)
         assert failed is not None and not failed.passed
         assert "unproven_state_consumer" in {

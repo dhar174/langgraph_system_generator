@@ -82,9 +82,10 @@ downstream read. Static QA currently requires a single, non-reentrant emitted
 path from each producer to the generated consumer. Intermediate nodes must be
 exact required-tool wrappers or undecorated, unmodified nodes returning empty
 updates. After the consumer, the single path through the terminal must consist
-of undecorated, unmodified empty-update nodes. Unresolved emitted edges,
-other paths, and overwritten or rebound handlers remain unproven and block
-qualification.
+of undecorated, unmodified empty-update nodes. Conditional routes must use a
+declared source and a verifiable scalar-label callback. Nested graph mutations,
+extra or unresolved routes, and overwritten or rebound handlers remain
+unproven and block qualification.
 
 Static QA checks the final candidate's declared types, tool binding, node
 registration, emitted graph paths, mapped dataflow, and a downstream read of
