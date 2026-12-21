@@ -62,6 +62,7 @@ from langgraph_system_generator.patterns import (
 from langgraph_system_generator.patterns.utils import render_additional_fields
 from langgraph_system_generator.notebook.required_tool_execution import (
     RUNTIME_HELPER,
+    required_state_consumer_code,
     required_tool_node_code,
 )
 from langgraph_system_generator.utils.error_handling import GenerationError, safe_exception_summary
@@ -700,6 +701,70 @@ class NotebookComposer:
                 section_cells.extend(
                     await self._resolve_builder_output(hook(self, context))
                 )
+
+            # Architecture-specific builders can bypass _create_node_cells.
+            # Replace their matching functions before graph registration.
+            if section_name == "nodes" and contract is not None:
+                required = [tool for tool in contract.tools if tool.required]
+                if required:
+                    overrides = {
+                        f"{tool.node}_node": required_tool_node_code(contract, tool.tool_id)
+                        for tool in required
+                    }
+                    consumers = sorted(
+                        {
+                            mapping.consumer_node
+                            for mapping in contract.mappings
+                            if mapping.consumer_node is not None
+                        }
+                    )
+                    overrides.update(
+                        {
+                            f"{consumer}_node": required_state_consumer_code(contract, consumer)
+                            for consumer in consumers
+                        }
+                    )
+                    replaced = set()
+                    for index, cell in enumerate(section_cells):
+                        if cell.cell_type != "code":
+                            continue
+                        try:
+                            tree = ast.parse(cell.content)
+                        except SyntaxError:
+                            continue
+                        lines = cell.content.splitlines(keepends=True)
+                        for function in reversed(tree.body):
+                            if (
+                                not isinstance(function, ast.FunctionDef)
+                                or function.name not in overrides
+                            ):
+                                continue
+                            first_line = min(
+                                [
+                                    function.lineno,
+                                    *(item.lineno for item in function.decorator_list),
+                                ]
+                            )
+                            lines[first_line - 1 : function.end_lineno] = [
+                                overrides[function.name] + "\n"
+                            ]
+                            replaced.add(function.name)
+                        section_cells[index] = cell.model_copy(
+                            update={"content": "".join(lines)}
+                        )
+                    section_cells.append(
+                        CellSpec(cell_type="code", content=RUNTIME_HELPER, section="nodes")
+                    )
+                    for name, code in overrides.items():
+                        if name in replaced:
+                            continue
+                        section_cells.append(
+                            CellSpec(
+                                cell_type="code",
+                                content=code,
+                                section="nodes",
+                            )
+                        )
 
             if section_cells:
                 feedback.sections_built.append(section_name)
@@ -1776,18 +1841,6 @@ Generate the complete Python function implementation."""
                     CellSpec(cell_type="code", content=node_code, section="nodes")
                 )
 
-        raw_contract = workflow_design.get("tool_data_contract")
-        if isinstance(raw_contract, dict) and any(isinstance(item, dict) and item.get("required") is True for item in raw_contract.get("tools", [])):
-            contract, _ = parse_tool_data_contract(raw_contract)
-            if contract is None:
-                raise GenerationError("Required tool contract is invalid.", code="required_tool_contract_invalid", phase="notebook_composition", status_code=422)
-            required = [tool for tool in contract.tools if tool.required]
-            if required:
-                cells.append(CellSpec(cell_type="code", content=RUNTIME_HELPER, section="nodes"))
-                for tool in required:
-                    cells.append(CellSpec(
-                        cell_type="code", content=required_tool_node_code(contract, tool.tool_id), section="nodes"
-                    ))
         return cells
 
     async def _generate_node_implementation(

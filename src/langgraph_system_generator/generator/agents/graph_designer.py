@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Mapping
 from typing import Any, Dict, List
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -44,6 +45,23 @@ from langgraph_system_generator.utils.generation_options import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _required_or_ambiguous_contract(raw: Any) -> bool:
+    """Only a contract whose tools are all explicitly optional may be discarded."""
+    if raw is None:
+        return False
+    if not isinstance(raw, Mapping):
+        return True
+    tools = raw.get("tools")
+    return not (
+        isinstance(tools, list)
+        and bool(tools)
+        and all(
+            isinstance(tool, Mapping) and tool.get("required") is False
+            for tool in tools
+        )
+    )
 
 
 class GraphDesigner:
@@ -126,6 +144,9 @@ class GraphDesigner:
                 "inputs and outputs mapping exact field names to those types, and mappings. "
                 "Each mapping has from and to endpoints {kind: state|tool, field, tool_id for a tool}; "
                 "tool-to-tool mappings additionally declare state_field for the intermediate value. "
+                "When a required tool output mapped to state feeds the final result, declare "
+                "consumer_node on that mapping: a downstream non-router, non-terminal node "
+                "that is reached only after its producer and precedes the terminal. "
                 "Explicitly map every required input and output, do not guess aliases, and use the "
                 "same tool ids, nodes and paths in tool_reachability.\n\n"
                 "Return a JSON object with this structure:\n"
@@ -195,7 +216,7 @@ class GraphDesigner:
             live_issues = validate_graph_design(live_result, registration)
             if self._has_blocking_issues(live_issues):
                 raw_contract = live_result.tool_data_contract
-                if isinstance(raw_contract, dict) and any(isinstance(tool, dict) and tool.get("required") is True for tool in raw_contract.get("tools", [])):
+                if _required_or_ambiguous_contract(raw_contract):
                     raise GenerationError(
                         "The graph containing an explicit tool contract is invalid.",
                         code="required_tool_graph_invalid",
@@ -226,7 +247,7 @@ class GraphDesigner:
             )
         except (ValueError, KeyError, TypeError, ValidationError) as exc:
             raw_contract = payload.get("tool_data_contract") if isinstance(payload, dict) else None
-            if isinstance(raw_contract, dict) and any(isinstance(tool, dict) and tool.get("required") is True for tool in raw_contract.get("tools", [])):
+            if _required_or_ambiguous_contract(raw_contract):
                 raise GenerationError(
                     "The graph containing an explicit required tool contract could not be parsed.",
                     code="required_tool_graph_invalid", phase="graph_design", status_code=422,

@@ -13,6 +13,7 @@ from langgraph_system_generator.generator.tool_contract import (
 )
 from langgraph_system_generator.notebook.required_tool_execution import (
     RUNTIME_HELPER,
+    required_state_consumer_code,
     required_tool_node_code,
 )
 from langgraph_system_generator.qa.validators import (
@@ -74,6 +75,58 @@ def _return_reads_field(function: ast.FunctionDef, field: str) -> bool:
             ):
                 return True
     return False
+
+
+def _downstream_preserves_output(
+    graph: Mapping[str, Any],
+    consumer: str,
+    registrations: Mapping[str, list[tuple[int, str]]],
+    functions: Mapping[str, list[tuple[int, ast.FunctionDef]]],
+) -> bool:
+    """Prove every emitted successor is a registered empty update through END."""
+    adjacency: dict[str, set[str]] = {}
+    for edge in graph.get("edges", []):
+        adjacency.setdefault(edge["from"], set()).add(edge["to"])
+    successors = adjacency.get(consumer, set())
+    if len(successors) != 1:
+        return False
+    pending = list(successors)
+    seen = {consumer}
+    reached_end = False
+    while pending:
+        node = pending.pop()
+        if node in {"END", "__end__"}:
+            reached_end = True
+            continue
+        if node in seen:
+            return False
+        seen.add(node)
+        bindings = registrations.get(node, [])
+        if len(bindings) != 1:
+            return False
+        definitions = functions.get(bindings[0][1], [])
+        if not definitions or definitions[-1][0] >= bindings[0][0]:
+            return False
+        body = definitions[-1][1].body
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            body = body[1:]
+        if not (
+            len(body) == 1
+            and isinstance(body[0], ast.Return)
+            and isinstance(body[0].value, ast.Dict)
+            and not body[0].value.keys
+        ):
+            return False
+        successors = adjacency.get(node, set())
+        if len(successors) != 1:
+            return False
+        pending.extend(successors)
+    return reached_end
 
 
 def _output_expression_type(value: ast.AST, inputs: Mapping[str, str]) -> str | None:
@@ -512,6 +565,36 @@ class RequiredToolContractRule(QAValidationRule):
             if producer is None:
                 continue
             consumed = False
+            if mapping.consumer_node is not None:
+                node = mapping.consumer_node
+                node_bindings = registrations.get(node, [])
+                definitions = functions.get(f"{node}_node", [])
+                consumed = bool(
+                    len(node_bindings) == 1
+                    and node_bindings[0][1] == f"{node}_node"
+                    and definitions
+                    and definitions[-1][0] < node_bindings[0][0]
+                    and _same_function(
+                        definitions[-1][1], required_state_consumer_code(contract, node)
+                    )
+                    and _reachable(emitted_graph, producer.node, node)
+                    and not _reachable(
+                        emitted_graph, "START", node, avoid=producer.node
+                    )
+                    and _downstream_preserves_output(
+                        emitted_graph, node, registrations, functions
+                    )
+                )
+                if not consumed:
+                    issues.append(
+                        {
+                            "code": "unproven_state_consumer",
+                            "tool_id": producer.tool_id,
+                            "field": mapping.target.field,
+                            "node": node,
+                        }
+                    )
+                continue
             for node, bindings_for_node in registrations.items():
                 if (
                     node == producer.node

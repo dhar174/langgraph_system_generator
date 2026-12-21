@@ -64,6 +64,25 @@ declared input arguments to that model, and invokes a LangGraph `ToolNode` only
 when the model requests that tool with the exact arguments. A mismatched call or
 result raises an error. This does not change endpoint or credential policy.
 
+A required tool-to-state mapping can opt in to a generated result presenter by
+declaring `consumer_node`, for example:
+
+```json
+{"from": {"kind": "tool", "tool_id": "schema_validator", "field": "valid"},
+ "to": {"kind": "state", "field": "validated"}, "consumer_node": "result"}
+```
+
+That named node must be downstream of the producer and cannot be reached by
+bypassing it; it cannot be a router, terminal, or required tool node. The
+generated consumer presents exactly its explicitly mapped state fields as a
+JSON string in `final_output` and in its `results` entry, including false
+validation values without interpreting them as success. Existing mappings
+without `consumer_node` retain their previous requirement for a proven
+downstream read. Static QA currently proves preservation after the generated
+consumer only along a single, non-reentrant emitted path whose downstream
+nodes return empty state updates through the terminal; other paths remain
+unproven and block qualification.
+
 Static QA checks the final candidate's declared types, tool binding, node
 registration, emitted graph paths, mapped dataflow, and a downstream read of
 tool outputs mapped to state. It recognizes a deliberately narrow subset of

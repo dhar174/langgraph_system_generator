@@ -62,6 +62,7 @@ class ContractMapping(BaseModel):
     source: ContractEndpoint = Field(alias="from")
     target: ContractEndpoint = Field(alias="to")
     state_field: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    consumer_node: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class ContractTool(BaseModel):
@@ -196,7 +197,11 @@ def _compatible(source: FieldType, target: FieldType) -> bool:
     return source == target or (source == "integer" and target == "number")
 
 
-def _reachable(workflow: Mapping[str, Any], start: str, end: str) -> bool:
+def _reachable(
+    workflow: Mapping[str, Any], start: str, end: str, *, avoid: str | None = None
+) -> bool:
+    if avoid in {start, end}:
+        return False
     if start == end:
         return True
     adjacency: dict[str, set[str]] = {}
@@ -225,6 +230,8 @@ def _reachable(workflow: Mapping[str, Any], start: str, end: str) -> bool:
     seen = {start}
     while pending:
         for target in adjacency.get(pending.popleft(), set()):
+            if target == avoid:
+                continue
             if target == end:
                 return True
             if target not in seen:
@@ -279,6 +286,26 @@ def validate_tool_data_contract(
         node.get("name")
         for node in workflow.get("nodes", [])
         if isinstance(node, Mapping)
+    }
+    node_specs = {
+        node.get("name"): node
+        for node in workflow.get("nodes", [])
+        if isinstance(node, Mapping) and isinstance(node.get("name"), str)
+    }
+    routing_nodes = {
+        edge.get("from", edge.get("source"))
+        for edge in workflow.get("conditional_edges", [])
+        if isinstance(edge, Mapping)
+    } | {
+        route.get("source")
+        for route in workflow.get("command_routes", [])
+        if isinstance(route, Mapping)
+    }
+    nodes_with_outgoing = routing_nodes | {
+        edge.get("from", edge.get("source"))
+        for edge in workflow.get("edges", [])
+        if isinstance(edge, Mapping)
+        and edge.get("to", edge.get("target")) not in {"END", "__end__"}
     }
     reachability = {
         entry.get("tool_id"): entry
@@ -354,6 +381,45 @@ def validate_tool_data_contract(
     writers: dict[str, tuple[str | None, str]] = {}
     for mapping in contract.mappings:
         source, target = mapping.source, mapping.target
+        if mapping.consumer_node is not None:
+            consumer = mapping.consumer_node
+            producer = by_id.get(source.tool_id or "")
+            role = str(node_specs.get(consumer, {}).get("role") or "").lower()
+            if (
+                source.kind != "tool"
+                or target.kind != "state"
+                or producer is None
+                or not producer.required
+                or consumer not in nodes
+                or consumer != consumer.lower()
+                or keyword.iskeyword(consumer)
+                or consumer in {tool.node for tool in contract.tools if tool.required}
+                or consumer in routing_nodes
+                or consumer not in nodes_with_outgoing
+                or consumer in set(workflow.get("terminal_nodes") or [])
+                or role
+                in {"router", "terminal", "finish", "final", "finalizer", "structural"}
+                or consumer in {"terminal", "finish"}
+            ):
+                add(
+                    "invalid_state_consumer",
+                    "A declared state consumer must be a non-routing, non-terminal node distinct from required tool nodes.",
+                    source.tool_id,
+                )
+            elif not _reachable(workflow, producer.node, consumer):
+                add(
+                    "unreachable_state_consumer",
+                    "The declared state consumer must be downstream of its producer.",
+                    producer.tool_id,
+                )
+            elif isinstance(workflow.get("entry_point"), str) and _reachable(
+                workflow, workflow["entry_point"], consumer, avoid=producer.node
+            ):
+                add(
+                    "bypassed_state_producer",
+                    "The declared state consumer cannot be reached without its producer.",
+                    producer.tool_id,
+                )
         ids = {
             endpoint.tool_id for endpoint in (source, target) if endpoint.kind == "tool"
         }

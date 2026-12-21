@@ -20,8 +20,7 @@ from langgraph_system_generator.generator.graph_design_registry import (
     normalize_graph_design,
 )
 from langgraph_system_generator.generator.state import (
-    CellSpec,
-    NotebookCompositionFeedback,
+    NotebookPlan,
     ToolPlanningFeedback,
     ToolSpec,
 )
@@ -363,6 +362,19 @@ def test_unplanned_graph_claim_is_not_marked_executable():
 async def test_real_design_and_planner_paths_keep_the_contract(budget_workflow):
     from langchain_core.messages import AIMessage
 
+    budget_workflow["nodes"].extend(
+        [
+            {"name": "result", "purpose": "present result"},
+            {"name": "terminal", "role": "terminal", "purpose": "finish"},
+        ]
+    )
+    budget_workflow["edges"].extend(
+        [
+            {"from": "validate", "to": "result"},
+            {"from": "result", "to": "terminal"},
+        ]
+    )
+    budget_workflow["tool_data_contract"]["mappings"][-1]["consumer_node"] = "result"
     designer = GraphDesigner.__new__(GraphDesigner)
     designer.registry = get_graph_design_registry()
     designer.llm = SimpleNamespace(
@@ -377,6 +389,7 @@ async def test_real_design_and_planner_paths_keep_the_contract(budget_workflow):
         == budget_workflow["tool_data_contract"]
     )
     assert "tool_data_contract" in designer.llm.ainvoke.call_args.args[0][0].content
+    assert "consumer_node" in designer.llm.ainvoke.call_args.args[0][0].content
 
     engineer = ToolchainEngineer.__new__(ToolchainEngineer)
     engineer.registry = get_tool_registry().clone()
@@ -393,6 +406,114 @@ async def test_real_design_and_planner_paths_keep_the_contract(budget_workflow):
         "schema_validator",
     }
     assert '"monthly_income"' in engineer.llm.ainvoke.call_args.args[0][1].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["missing", "true", None])
+@pytest.mark.parametrize("invalid_graph", ["validation", "parse"])
+async def test_invalid_graph_does_not_discard_ambiguous_contract(
+    budget_workflow, flag, invalid_graph
+):
+    from langchain_core.messages import AIMessage
+
+    workflow = deepcopy(budget_workflow)
+    tool = workflow["tool_data_contract"]["tools"][0]
+    if flag == "missing":
+        tool.pop("required")
+    else:
+        tool["required"] = flag
+    workflow["tool_data_contract"]["tools"][1]["required"] = False
+    if invalid_graph == "validation":
+        workflow["entry_point"] = "missing"
+    else:
+        workflow["edges"] = [{"from": "calculate"}]
+    designer = GraphDesigner.__new__(GraphDesigner)
+    designer.registry = get_graph_design_registry()
+    designer.llm = SimpleNamespace(
+        ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps(workflow)))
+    )
+    with pytest.raises(GenerationError) as error:
+        await designer.design_workflow({"architecture_type": "router"}, [])
+    assert error.value.code == "required_tool_graph_invalid"
+    assert designer.llm.ainvoke.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_graph_all_explicit_optional_still_uses_fallback(budget_workflow):
+    from langchain_core.messages import AIMessage
+
+    workflow = deepcopy(budget_workflow)
+    for tool in workflow["tool_data_contract"]["tools"]:
+        tool["required"] = False
+    workflow["entry_point"] = "missing"
+    designer = GraphDesigner.__new__(GraphDesigner)
+    designer.registry = get_graph_design_registry()
+    designer.llm = SimpleNamespace(
+        ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps(workflow)))
+    )
+    result = await designer.design_workflow({"architecture_type": "router"}, [])
+    assert result.feedback.fallback_used
+    assert designer.llm.ainvoke.await_count == 1
+
+
+@pytest.mark.parametrize(
+    "fault,expected",
+    [
+        ("missing", "invalid_state_consumer"),
+        ("self", "invalid_state_consumer"),
+        ("terminal", "invalid_state_consumer"),
+        ("router", "invalid_state_consumer"),
+        ("unreachable", "unreachable_state_consumer"),
+        ("bypass", "bypassed_state_producer"),
+        ("wrong_mapping", "invalid_state_consumer"),
+    ],
+)
+def test_declared_state_consumer_must_be_eligible_and_downstream(
+    budget_workflow, planned_tools, fault, expected
+):
+    workflow = deepcopy(budget_workflow)
+    workflow["nodes"].extend(
+        [
+            {"name": "result", "purpose": "present result"},
+            {"name": "terminal", "role": "terminal", "purpose": "finish"},
+            {"name": "router", "role": "router", "purpose": "route"},
+            {"name": "orphan", "purpose": "unreachable"},
+        ]
+    )
+    workflow["edges"].extend(
+        [
+            {"from": "validate", "to": "result"},
+            {"from": "result", "to": "terminal"},
+            {"from": "router", "to": "terminal"},
+            {"from": "orphan", "to": "terminal"},
+        ]
+    )
+    consumer = {
+        "missing": "missing",
+        "self": "validate",
+        "terminal": "terminal",
+        "router": "router",
+        "unreachable": "orphan",
+    }.get(fault, "result")
+    mapping = workflow["tool_data_contract"]["mappings"][-1]
+    mapping["consumer_node"] = consumer
+    if fault == "wrong_mapping":
+        mapping.pop("consumer_node")
+        workflow["tool_data_contract"]["mappings"][0]["consumer_node"] = consumer
+    if fault == "bypass":
+        workflow["entry_point"] = "router"
+        workflow["edges"].extend(
+            [
+                {"from": "router", "to": "calculate"},
+                {"from": "router", "to": "result"},
+            ]
+        )
+    with pytest.raises(GenerationError) as error:
+        ToolchainEngineer._planning_result(
+            workflow, planned_tools, ToolPlanningFeedback()
+        )
+    assert error.value.code == "required_tool_contract_invalid"
+    assert expected in {item["code"] for item in error.value.details["issues"]}
 
 
 @pytest.mark.asyncio
@@ -444,6 +565,18 @@ async def test_composed_budget_graph_consumes_real_tool_results(
     ]
     workflow["terminal_nodes"] = ["terminal"]
     workflow["checkpointing"] = False
+    next(
+        mapping
+        for mapping in workflow["tool_data_contract"]["mappings"]
+        if mapping["to"] == _endpoint("state", "validated")
+    )["consumer_node"] = "result"
+    workflow["tool_data_contract"]["mappings"].append(
+        {
+            "from": _endpoint("tool", "remaining", "data_processor"),
+            "to": _endpoint("state", "remaining"),
+            "consumer_node": "result",
+        }
+    )
     tools = [item.model_dump() for item in planned_tools]
     planning_feedback = ToolPlanningFeedback()
     ToolchainEngineer._planning_result(workflow, planned_tools, planning_feedback)
@@ -485,53 +618,30 @@ def schema_validator(
     composer._generate_tool_implementation = AsyncMock(
         side_effect=lambda tool, **_: sources[tool["tool_id"]]
     )
-    create_pattern_nodes = composer._create_pattern_node_cells
-
-    def with_budget_presenter(*args, **kwargs):
-        cells = create_pattern_nodes(*args, **kwargs)
-        return [
-            cell
-            if not any(
-                line.startswith("def result_node(")
-                for line in cell.content.splitlines()
-            )
-            else cell.model_copy(
-                update={
-                    "content": """
-def result_node(state):
-    return {
-        "final_output": (
-            "accepted:" + str(state["remaining"]) if state["validated"] else "rejected"
-        )
-    }
-"""
-                }
-            )
-            for cell in cells
-        ]
-
-    composer._create_pattern_node_cells = with_budget_presenter
-    state_cells = composer._create_state_cells(workflow)
-    tool_cells = await composer._create_tool_cells(
-        tools, NotebookCompositionFeedback(), workflow
+    composition = await composer.compose_notebook(
+        NotebookPlan(title="Budget fixture", architecture_type="router"),
+        workflow,
+        tools,
+        {"architecture_type": "router"},
+        tool_planning_feedback=planning_feedback,
     )
-    node_cells = await composer._create_node_cells(
-        workflow, NotebookCompositionFeedback(), tools
+    state_cells = [cell for cell in composition.cells if cell.section == "state"]
+    tool_cells = [cell for cell in composition.cells if cell.section == "tools"]
+    node_cells = [cell for cell in composition.cells if cell.section == "nodes"]
+    graph_cell = next(
+        cell
+        for cell in composition.cells
+        if cell.section == "graph" and "CANONICAL_GRAPH_SPEC =" in cell.content
     )
     schema = composer._canonical_graph_schema(workflow)
-    graph_code = composer._generate_canonical_graph_code(workflow, schema)
+    graph_code = graph_cell.content
     from langgraph_system_generator.notebook.composer import (
         NotebookComposer as NotebookFileComposer,
     )
     from langgraph_system_generator.qa.required_tools import RequiredToolContractRule
     from langgraph_system_generator.qa.validators import NotebookValidationContext
 
-    all_cells = [
-        *state_cells,
-        *tool_cells,
-        *node_cells,
-        CellSpec(cell_type="code", section="graph", content=graph_code),
-    ]
+    all_cells = list(composition.cells)
 
     def validate_cells(cells):
         notebook = NotebookFileComposer().build_notebook(cells)
@@ -551,7 +661,7 @@ def result_node(state):
     for fragment in (
         "TOOLS_BY_ID =",
         "def validate_node(state: WorkflowState)",
-        'state["validated"]',
+        "state['validated']",
         '"monthly_income": income',
         'workflow.add_edge("calculate", "validate")',
         'workflow.add_edge(START, "choose")',
@@ -563,7 +673,7 @@ def result_node(state):
             fragment,
             fragment.replace("TOOLS_BY_ID =", "OTHER_REGISTRY =")
             .replace("def validate_node", "def replaced_node")
-            .replace('state["validated"]', "True")
+            .replace("state['validated']", "True")
             .replace('"monthly_income": income', '"monthly_income": "bad"')
             .replace('workflow.add_edge("calculate", "validate")', "# edge removed")
             .replace('workflow.add_edge(START, "choose")', "# entry removed")
@@ -576,6 +686,35 @@ def result_node(state):
         failed = validate_cells(broken)
         assert failed is not None and not failed.passed, fragment
         assert failed.severity == "error"
+
+    broken = [cell.model_copy(deep=True) for cell in all_cells]
+    terminal = next(cell for cell in broken if "def terminal_node(" in cell.content)
+    terminal.content = terminal.content.replace(
+        "return {}", 'return {"final_output": "replaced"}'
+    )
+    failed = validate_cells(broken)
+    assert failed is not None and not failed.passed
+    assert "unproven_state_consumer" in {
+        issue["code"] for issue in failed.evidence["issues"]
+    }
+    for original, replacement in (
+        (
+            branch_statement,
+            branch_statement.replace('"other": "other"', '"other": "result"'),
+        ),
+        (
+            'workflow.add_edge("terminal", END)',
+            'workflow.add_edge("terminal", END)\nworkflow.add_edge("terminal", "result")',
+        ),
+    ):
+        broken = [cell.model_copy(deep=True) for cell in all_cells]
+        graph_cell = next(cell for cell in broken if original in cell.content)
+        graph_cell.content = graph_cell.content.replace(original, replacement, 1)
+        failed = validate_cells(broken)
+        assert failed is not None and not failed.passed
+        assert "unproven_state_consumer" in {
+            issue["code"] for issue in failed.evidence["issues"]
+        }
 
     from langgraph_system_generator.generator.nodes import (
         package_outputs_node,
@@ -594,6 +733,17 @@ def result_node(state):
         "tools_plan": tools,
     }
     static = await static_qa_node(state)
+    good_outcome = derive_generation_outcome(
+        static["qa_reports"],
+        candidate_sha256=candidate_id(all_cells),
+        pipeline="completed",
+        has_cells=True,
+    )
+    assert good_outcome.usability == "no_known_blockers", "\n".join(
+        f"{item.rule_id}: {item.message} {item.evidence}"
+        for item in static["qa_reports"]
+        if not item.passed and item.severity == "error"
+    )
     stamped = next(
         item
         for item in static["qa_reports"]
@@ -628,6 +778,11 @@ def result_node(state):
         }
     )
     manifest = packaged["artifacts_manifest"]
+    assert packaged["generation_complete"] is True
+    assert manifest["generation_outcome"]["pipeline"] == "completed"
+    assert manifest["generation_outcome"]["static_qa"] == "passed"
+    assert manifest["generation_outcome"]["usability"] == "no_known_blockers"
+    assert manifest["generation_outcome"]["environment_smoke"]["result"] == "not_run"
     assert (
         manifest["graph_exports"]["schema"]["tool_data_contract"]
         == workflow["tool_data_contract"]
@@ -719,7 +874,13 @@ def result_node(state):
     )
     assert result["remaining"] == 1800
     assert result["validated"] is True
-    assert result["final_output"] == "accepted:1800.0"
+    assert json.loads(result["final_output"]) == {"remaining": 1800, "validated": True}
+    assert result["results"]["result"] == result["final_output"]
+    rejected = namespace["result_node"]({"remaining": 1800, "validated": False})
+    assert json.loads(rejected["final_output"]) == {
+        "remaining": 1800,
+        "validated": False,
+    }
     assert calls == [
         ("processor", {"income": 3000.0, "expenses": 1000.0, "savings": 200.0}),
         (

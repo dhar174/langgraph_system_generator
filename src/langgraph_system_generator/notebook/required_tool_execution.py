@@ -79,3 +79,24 @@ def required_tool_node_code(contract: ToolDataContract, tool_id: str) -> str:
     _lnf_validate_tool_fields(result, {tool.outputs!r}, "tool output")
     return {{{output_entries}}}
 '''
+
+
+def required_state_consumer_code(contract: ToolDataContract, node: str) -> str:
+    """Present only the state fields explicitly assigned to this consumer."""
+    fields = sorted(
+        {
+            mapping.target.field
+            for mapping in contract.mappings
+            if mapping.consumer_node == node
+            and mapping.source.kind == "tool"
+            and mapping.target.kind == "state"
+        }
+    )
+    entries = ", ".join(f"{field!r}: state[{field!r}]" for field in fields)
+    return f'''def {node}_node(state: WorkflowState) -> dict:
+    """Present explicitly mapped tool outputs without inferring their meaning."""
+    import json
+
+    rendered = json.dumps({{{entries}}}, ensure_ascii=False, sort_keys=True)
+    return {{"final_output": rendered, "results": {{{node!r}: rendered}}}}
+'''
