@@ -6,6 +6,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import ValidationError
 
 from langgraph_system_generator import cli
@@ -188,6 +189,44 @@ async def test_dialog_model_provenance_and_requested_override_are_preserved():
     assert "user: " + AUTHOR not in message
     assert "Separate request summary" in message
     assert AUTHOR in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_messages", [False, True])
+async def test_analyst_accepts_langchain_dialog_roles(as_messages):
+    follow_up = "Show a monthly total."
+    turns = [
+        {"type": "human", "content": BUDGET},
+        {"type": "ai", "content": "Which output?"},
+        {"type": "human", "content": follow_up},
+    ]
+    if as_messages:
+        turns = [HumanMessage(BUDGET), AIMessage("Which output?"), HumanMessage(follow_up)]
+    payload = {
+        "constraints": [{"type": "goal", "value": "Budget notebook"}],
+        "intent": {
+            "runtime_kind": "application",
+            "application_objective": fact("budget", turn=1),
+            "outputs": {"status": "explicit", "items": [fact("monthly total", turn=3)]},
+        },
+    }
+    llm = MagicMock()
+    llm.ainvoke = AsyncMock(return_value=MagicMock(content=json.dumps(payload)))
+    with patch(
+        "langgraph_system_generator.generator.agents.requirements_analyst.ChatOpenAI",
+        return_value=llm,
+    ):
+        result = await RequirementsAnalyst().analyze_dialog(turns)
+
+    intent = result.generation_intent
+    assert intent.extraction == "model"
+    assert intent.runtime_kind == "application"
+    assert intent.application_objective.source.role == "user"
+    assert intent.application_objective.source.turn == 1
+    assert intent.outputs.items[0].source.turn == 3
+    assert "assistant: Which output?" in llm.ainvoke.await_args.args[0][1].content
+    if not as_messages:
+        assert normalize_generation_intent("", turns, payload=payload["intent"]) == intent
 
 
 @pytest.mark.asyncio

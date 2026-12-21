@@ -11,7 +11,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
-from langgraph_system_generator.generator.intent import normalize_generation_intent
+from langgraph_system_generator.generator.intent import (
+    normalize_dialog_role,
+    normalize_generation_intent,
+)
 from langgraph_system_generator.generator.state import (
     build_constraint_type_registry,
     Constraint,
@@ -150,7 +153,7 @@ class RequirementsAnalyst:
                 )
                 content = str(getattr(message, "content", ""))
 
-            role = role.strip().lower() or "user"
+            role = normalize_dialog_role(role)
             content = content.strip()
             if content:
                 normalized.append({"role": role, "content": content})

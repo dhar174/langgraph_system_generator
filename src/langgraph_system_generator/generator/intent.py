@@ -134,6 +134,12 @@ _LIST_FIELDS = (
 _ALLOWED_ROLES = {"user", "assistant", "system"}
 
 
+def normalize_dialog_role(role: str) -> str:
+    """Use the same role names for LangChain messages and transcript turns."""
+    role = role.strip().lower() or "user"
+    return {"human": "user", "ai": "assistant"}.get(role, role)
+
+
 def _turns(
     prompt: str, messages: Sequence[Mapping[str, Any] | str] | None
 ) -> list[tuple[str, str]]:
@@ -142,7 +148,9 @@ def _turns(
         if isinstance(message, str):
             role, text = "user", message
         elif isinstance(message, Mapping):
-            role = str(message.get("role") or message.get("type") or "user").lower()
+            role = normalize_dialog_role(
+                str(message.get("role") or message.get("type") or "user")
+            )
             text = str(message.get("content") or "")
         else:
             continue
