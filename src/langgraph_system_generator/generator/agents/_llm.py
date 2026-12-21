@@ -20,6 +20,7 @@ from langgraph_system_generator.utils.error_handling import GenerationError
 from langgraph_system_generator.utils.llm_endpoint_security import authorize_endpoint
 from langgraph_system_generator.utils.model_compatibility import (
     chat_openai_compatibility_kwargs,
+    validate_generation_options,
 )
 
 _owned_transports: ContextVar[list[tuple[httpx.Client, httpx.AsyncClient]] | None] = (
@@ -57,6 +58,10 @@ def build_chat_llm(
         temperature=0.0,
     )
     binding = authorize_endpoint(config.api_base, config.endpoint_policy)
+    validate_generation_options(
+        config.model, provider_id=binding.provider_id,
+        reasoning_effort=config.reasoning_effort, max_tokens=config.max_tokens,
+    )
     key = binding.credential()
     install_llm_log_redaction()
 
@@ -142,7 +147,7 @@ def build_chat_llm(
         "timeout": DEFAULT_TIMEOUT,
     }
     compatibility_kwargs = chat_openai_compatibility_kwargs(
-        config.model, api_base=binding.base_url
+        config.model, api_base=binding.base_url, reasoning_effort=config.reasoning_effort
     )
     if compatibility_kwargs:
         llm_kwargs.update(compatibility_kwargs)

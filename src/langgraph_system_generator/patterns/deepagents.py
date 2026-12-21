@@ -16,6 +16,7 @@ from langgraph_system_generator.utils.model_compatibility import (
     DEFAULT_MODEL,
     LUNA_MODEL,
     OPENAI_BASE_URL,
+    OPENAI_MODEL_PROFILES,
 )
 
 
@@ -73,8 +74,6 @@ class WorkflowState(TypedDict, total=False):
         model_name = config.model or DEFAULT_MODEL
         default_model = model_name if ":" in model_name else f"openai:{model_name}"
         default_model_literal = json.dumps(default_model)
-        luna_model_literal = json.dumps(LUNA_MODEL)
-        luna_prefixed_model_literal = json.dumps(f"openai:{LUNA_MODEL}")
         if use_notebook_helper:
             model_setup = """    try:
         model = make_llm()
@@ -89,19 +88,21 @@ class WorkflowState(TypedDict, total=False):
         "DEEP_AGENTS_MODEL",
         {default_model_literal},
     )
-    if configured_model in {{{luna_model_literal}, {luna_prefixed_model_literal}}}:
+    openai_model = configured_model.removeprefix("openai:")
+    if openai_model in {tuple(OPENAI_MODEL_PROFILES)!r}:
         from langchain_openai import ChatOpenAI
 
-        model_kwargs = {{"model": {luna_model_literal}}}
+        model_kwargs = {{"model": openai_model}}
         api_base = os.environ.get("OPENAI_API_BASE") or os.environ.get("OPENAI_BASE_URL")
         if api_base:
             model_kwargs["base_url"] = api_base
         if api_base in (None, "", {OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}):
             model_kwargs.update(
                 use_responses_api=True,
-                reasoning={{"effort": "low"}},
                 output_version="responses/v1",
             )
+            if openai_model == {LUNA_MODEL!r}:
+                model_kwargs["reasoning"] = {{"effort": "low"}}
         else:
             model_kwargs["temperature"] = 0
         model = ChatOpenAI(**model_kwargs)

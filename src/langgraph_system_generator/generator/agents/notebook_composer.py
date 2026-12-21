@@ -61,6 +61,7 @@ from langgraph_system_generator.utils.config import ModelConfig, settings
 from langgraph_system_generator.utils.model_compatibility import (
     LUNA_MODEL,
     OPENAI_BASE_URL,
+    OPENAI_MODEL_PROFILES,
 )
 
 
@@ -193,6 +194,10 @@ class NotebookComposer:
             model=model,
             model_config=self.model_config,
             chat_openai_class=ChatOpenAI,
+        )
+        # Per-response generation budgets are not settings for the generated app.
+        self.model_config = self.model_config.model_copy(
+            update={"max_tokens": None, "reasoning_effort": None}
         )
         self.registry = (
             registry.clone()
@@ -1022,12 +1027,13 @@ else:
                 "    kwargs: dict[str, object] = {",
                 '        "model": model,',
                 "    }",
-                f"    if model == {LUNA_MODEL!r} and not CUSTOM_LLM_PROVIDER and API_BASE in ({OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}):",
+                f"    if model in {tuple(OPENAI_MODEL_PROFILES)!r} and not CUSTOM_LLM_PROVIDER and API_BASE in ({OPENAI_BASE_URL!r}, {OPENAI_BASE_URL + '/'!r}):",
                 "        kwargs.update(",
                 "            use_responses_api=True,",
-                '            reasoning={"effort": "low"},',
                 '            output_version="responses/v1",',
                 "        )",
+                f"        if model == {LUNA_MODEL!r}:",
+                '            kwargs["reasoning"] = {"effort": "low"}',
                 "    else:",
                 '        kwargs["temperature"] = temperature',
                 "    if not API_BASE:",

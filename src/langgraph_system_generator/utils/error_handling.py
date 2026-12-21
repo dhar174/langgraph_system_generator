@@ -24,6 +24,7 @@ def safe_exception_summary(exc: Exception) -> str:
             "primary pattern did not match architecture_type",
             "unsupported primary",
             "malformed patterns",
+            "Model response was incomplete due to the output token limit.",
         ):
             if category in str(exc):
                 return summary + ": " + category

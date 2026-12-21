@@ -104,15 +104,7 @@
                                     </label>
                                     <select id="model" name="model">
                                         <option value="">Server default</option>
-                                        <optgroup label="OpenAI">
-                                            <option value="gpt-6-luna">GPT-6 Luna (Low reasoning)</option>
-                                            <option value="gpt-5.5">GPT-5.5 (Latest flagship)</option>
-                                            <option value="gpt-5.4">GPT-5.4 (Current balanced)</option>
-                                            <option value="gpt-5.4-mini">GPT-5.4 Mini (Current cost-effective)</option>
-                                            <option value="gpt-5.4-nano">GPT-5.4 Nano (Current fastest)</option>
-                                            <option value="gpt-5.2">GPT-5.2 (Previous flagship)</option>
-                                            <option value="gpt-5.1">GPT-5.1</option>
-                                        </optgroup>
+                                        <optgroup label="OpenAI" id="openaiModelOptions"></optgroup>
                                         <optgroup label="Custom">
                                             <option value="custom">Enter a model identifier</option>
                                         </optgroup>
@@ -120,6 +112,7 @@
                                     <small class="help-text">
                                         Live generation currently supports OpenAI-compatible models only.
                                     </small>
+                                    <small class="help-text" id="modelCapabilitiesStatus" role="status">Loading model capabilities.</small>
                                 </div>
 
                                 <!-- Custom Endpoint Override -->
@@ -174,6 +167,14 @@
                                     <small class="help-text">Roadmap placeholder only. Not part of the current live-generation contract.</small>
                                 </div>
 
+                                <div class="form-group">
+                                    <label for="reasoningEffort">Reasoning effort</label>
+                                    <select id="reasoningEffort" name="reasoningEffort" disabled>
+                                        <option value="">Model default</option>
+                                    </select>
+                                    <small class="help-text" id="reasoningHelp">Available for supported OpenAI models.</small>
+                                </div>
+
                                 <!-- Temperature -->
                                 <div class="form-group">
                                     <label for="temperature">
@@ -192,21 +193,22 @@
                                     >
                                 </div>
 
-                                <!-- Max Tokens -->
+                                <!-- Max Output Tokens -->
                                 <div class="form-group">
                                     <label for="maxTokens">
-                                        Max Tokens
-                                        <span class="tooltip" tabindex="0" role="button" aria-label="Help: Maximum length of generated output" data-tooltip="Maximum length of generated output">i</span>
+                                        Max Output Tokens
+                                        <span class="tooltip" tabindex="0" role="button" aria-label="Help: Maximum output tokens per generation model response, including reasoning" data-tooltip="Maximum output tokens per generation model response, including reasoning">i</span>
                                     </label>
                                     <input 
                                         type="number" 
                                         id="maxTokens" 
                                         name="maxTokens" 
-                                        min="100" 
+                                        min="1"
                                         max="32768" 
                                         step="1"
-                                        placeholder="Default (4000)"
+                                        placeholder="Provider default"
                                     >
+                                    <small class="help-text" id="maxTokensHelp">Optional limit per model response, including reasoning tokens. Leave blank for the provider default.</small>
                                 </div>
 
                                 <!-- Agent Type -->

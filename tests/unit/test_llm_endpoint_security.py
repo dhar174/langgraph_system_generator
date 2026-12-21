@@ -134,6 +134,124 @@ def assert_luna_request(request):
     assert {"temperature", "top_p", "logprobs", "top_logprobs"}.isdisjoint(payload)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "effort", "expected_effort"),
+    [
+        ("gpt-6-luna", None, "low"),
+        ("gpt-6-luna", "none", "none"),
+        ("gpt-6.1-terra", "none", "none"),
+        ("gpt-6.2-sol", "xhigh", "xhigh"),
+        ("gpt-6.3-astra", "max", "max"),
+        ("gpt-6.3-astra", None, None),
+    ],
+)
+async def test_current_profiles_send_real_responses_payload(
+    model, effort, expected_effort, live_model_probe, tmp_path
+):
+    payload = {
+        "prompt": "Model probe", "mode": "live", "output_dir": str(tmp_path),
+        "model": model, "max_tokens": 128000, "temperature": 0.4,
+    }
+    if effort is not None:
+        payload["reasoning_effort"] = effort
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        response = await client.post("/generate", json=payload)
+    assert response.status_code == 502
+    (request,) = live_model_probe
+    body = json.loads(request.content)
+    assert str(request.url) == OPENAI_BASE + "/responses"
+    assert body["model"] == model and body["max_output_tokens"] == 128000
+    assert body.get("reasoning") == (
+        {"effort": expected_effort} if expected_effort else None
+    )
+    assert {"temperature", "top_p", "logprobs", "top_logprobs"}.isdisjoint(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "effort", "tokens", "code"),
+    [
+        ("gpt-6.2-sol", "none", None, "unsupported_reasoning_effort"),
+        ("legacy-model", "high", None, "unsupported_reasoning_effort"),
+        ("legacy-model", None, 32769, "invalid_max_tokens"),
+    ],
+)
+async def test_invalid_model_options_rejected_before_credentials_or_provider(
+    model, effort, tokens, code, live_model_probe, monkeypatch
+):
+    monkeypatch.delenv("OPENAI_API_KEY")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        response = await client.post("/generate", json={
+            "prompt": "Model probe", "mode": "live", "model": model,
+            "reasoning_effort": effort, "max_tokens": tokens,
+        })
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == code
+    assert not live_model_probe
+
+
+def test_cli_options_reach_responses_request(tmp_path, live_model_probe):
+    assert cli.main([
+        "generate", "Model probe", "--mode", "live", "--output", str(tmp_path),
+        "--model", "gpt-6.2-sol", "--reasoning-effort", "high",
+        "--max-tokens", "128000",
+    ]) == 1  # mock deliberately terminates the graph at the provider boundary
+    (request,) = live_model_probe
+    body = json.loads(request.content)
+    assert body["reasoning"] == {"effort": "high"}
+    assert body["max_output_tokens"] == 128000
+
+
+@pytest.mark.parametrize("model_id", ["custom-model", "gpt-6-luna"])
+def test_local_custom_model_keeps_preexisting_large_token_limit(monkeypatch, outbound, model_id):
+    register(monkeypatch)
+    model = build_chat_llm(model_config=ModelConfig(
+        model=model_id, api_base=CUSTOM_BASE, endpoint_policy="hosted",
+        max_tokens=40000,
+    ))
+    model.invoke("offline")
+    (request,) = outbound[0]
+    body = json.loads(request.content)
+    assert body.get("max_tokens", body.get("max_completion_tokens")) == 40000
+
+
+def test_sdk_incomplete_responses_metadata_blocks_partial_text(outbound):
+    from langgraph_system_generator.generator.utils import OutputLimitError, get_message_text
+
+    outbound[1]["body"] = {
+        "id": "resp_fake", "object": "response", "created_at": 0,
+        "model": "gpt-6-luna", "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [{"id": "msg_fake", "type": "message", "role": "assistant", "status": "incomplete",
+                    "content": [{"type": "output_text", "text": '{"plausible": true}', "annotations": []}]}],
+    }
+    response = build_chat_llm(model_config=ModelConfig(model="gpt-6-luna", max_tokens=1)).invoke("offline")
+    with pytest.raises(OutputLimitError):
+        get_message_text(response)
+
+
+@pytest.mark.asyncio
+async def test_capability_registry_reports_configured_server_default(monkeypatch):
+    monkeypatch.setattr(settings, "default_model", "gpt-6.2-sol")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        response = await client.get("/model-capabilities")
+    data = response.json()
+    assert data["default_model"] == "gpt-6.2-sol"
+    profiles = {item["id"]: item for item in data["models"]}
+    assert set(profiles) == {"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}
+    assert profiles["gpt-6-luna"]["default_reasoning_effort"] == "low"
+    assert profiles["gpt-6.2-sol"]["default_reasoning_effort"] is None
+    assert "none" not in profiles["gpt-6.2-sol"]["reasoning_efforts"]
+    assert all(item["max_output_tokens"] == 128000 for item in profiles.values())
+
+
 @pytest.mark.parametrize("configured", ["gpt-6-luna", "gpt-5-mini"])
 def test_cli_omitted_model_uses_luna(monkeypatch, tmp_path, live_model_probe, configured):
     monkeypatch.setattr(cli.settings, "default_model", configured)

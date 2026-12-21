@@ -259,7 +259,11 @@ class TransactionalJobStore:
             raise JobError("identity_required", 401)
         if not key or len(key.encode("utf-8")) > 256:
             raise JobError("idempotency_key_invalid", 400)
-        canonical = _json(request.model_dump(mode="json"))
+        payload = request.model_dump(mode="json")
+        # Preserve fingerprints created before the optional field was added.
+        if request.reasoning_effort is None:
+            payload.pop("reasoning_effort")
+        canonical = _json(payload)
         if len(canonical) > 65536:
             raise JobError("job_request_too_large", 413)
         fingerprint = hashlib.sha256(canonical).hexdigest()

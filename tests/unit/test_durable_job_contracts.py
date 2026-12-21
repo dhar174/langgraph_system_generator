@@ -90,6 +90,53 @@ def test_concurrent_idempotent_acceptance(store):
     assert len(backend.pending_dispatch()) == 1
 
 
+def test_omitted_reasoning_preserves_legacy_request_fingerprint(store):
+    import hashlib
+    import json
+
+    backend, _ = store
+    old_payload = REQUEST.model_dump(mode="json")
+    old_payload.pop("reasoning_effort")
+    canonical = json.dumps(
+        old_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    accepted_job = backend.accept(OWNER, "legacy-fingerprint", REQUEST).job
+    assert accepted_job.request_fingerprint == hashlib.sha256(canonical).hexdigest()
+    assert not backend.accept(OWNER, "legacy-fingerprint", REQUEST).created
+    changed = REQUEST.model_copy(update={"reasoning_effort": "high"})
+    with pytest.raises(JobError, match="idempotency_conflict"):
+        backend.accept(OWNER, "legacy-fingerprint", changed)
+
+
+@pytest.mark.asyncio
+async def test_attempt_forwards_reasoning_and_output_limit(store, monkeypatch, tmp_path):
+    from langgraph_system_generator import __version__, cli
+    from langgraph_system_generator.jobs.attempt_process import generate
+
+    backend, _ = store
+    request = GenerationRequestEnvelope(
+        prompt="offline", model="gpt-6.2-sol", reasoning_effort="high",
+        max_tokens=128000, generator_version=__version__,
+    )
+    job = backend.accept(OWNER, "forward-settings", request).job
+    monkeypatch.setenv("LNF_WORKER_OUTPUT_ROOT", str(tmp_path))
+    monkeypatch.setenv("LNF_JOB_PROVIDER_BINDINGS", '{"openai-v1":"openai"}')
+    monkeypatch.setenv("LNF_JOB_PROVIDER_REFS", '["openai-v1"]')
+    seen = {}
+
+    async def stop_at_generation(*args, **kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop before generation")
+
+    monkeypatch.setattr(cli, "generate_artifacts", stop_at_generation)
+    with pytest.raises(RuntimeError, match="stop before generation"):
+        await generate(
+            {"job": job.model_dump(mode="json"), "directory": str(tmp_path / "attempt")},
+            lambda event: None,
+        )
+    assert seen["reasoning_effort"] == "high" and seen["max_tokens"] == 128000
+
+
 def test_overdue_dispatch_backlog_does_not_hide_eligible_intents(store):
     backend, clock = store
     overdue = [

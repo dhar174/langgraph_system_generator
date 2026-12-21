@@ -72,9 +72,8 @@ lnf generate "Create a data analyzer" \
   --formats ipynb html
 ```
 
-The CLI intentionally keeps advanced model/provider overrides out of the flag
-surface. For request-scoped `model`, `temperature`, `max_tokens`, or
-`custom_endpoint`, use the API instead of the CLI.
+Use `--model`, `--custom-endpoint`, `--reasoning-effort`, and `--max-tokens`
+for request-scoped model options. Use the API for `temperature` overrides.
 
 #### `lnf build-index`
 
@@ -263,7 +262,8 @@ single-operator admission, request-bound fallback and SSE retention semantics.
   // Advanced options
   "model": "string (optional)",
   "temperature": "float (optional, 0.0-2.0)",
-  "max_tokens": "int (optional, 1-32768)",
+  "max_tokens": "int (optional, provider/model limit applies)",
+  "reasoning_effort": "none | low | medium | high | xhigh | max (optional, model-specific)",
   "agent_type": "string (optional)",
   "custom_endpoint": "string (optional)"
 }
@@ -517,9 +517,15 @@ All requests are validated using Pydantic models:
 **Validation Rules:**
 - `prompt`: Required, max 5000 characters
 - `mode`: Must be "stub" or "live"
-- `temperature`: Must be 0.0-2.0. For `gpt-6-luna` on the official OpenAI endpoint,
-  low reasoning requires omitting sampling temperature from the provider request.
-- `max_tokens`: Must be 1-32768
+- `temperature`: Must be 0.0-2.0. Current first-party reasoning profiles omit
+  sampling parameters from the provider request.
+- `max_tokens`: Optional output limit per response, including reasoning tokens.
+  Recognized current OpenAI profiles allow 1-128000; other HTTP models retain
+  the 1-32768 limit. Omission uses the provider default.
+- `reasoning_effort`: `low`, `medium`, `high`, `xhigh`, or `max` for current
+  profiles; `none` is also available for Terra and Luna. Omission keeps Luna
+  at Notebook Foundry's low setting and uses the provider default for others.
+  Generation options do not configure the generated notebook's runtime calls.
 - `formats`: Must be valid format names
 - `agent_type`: Must be one of `router`, `subagents`, `hybrid`, `autoagent`, `deepagents`
 - `custom_endpoint`: Must be a valid `http` or `https` URL when provided, and requires an explicit model

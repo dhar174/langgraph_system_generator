@@ -1,6 +1,7 @@
 from langchain_core.messages import AIMessage
 
 from langgraph_system_generator.generator.utils import get_message_text
+from langgraph_system_generator.generator.utils import OutputLimitError
 from langgraph_system_generator.patterns.utils import build_llm_init
 from langgraph_system_generator.utils.model_compatibility import (
     DEFAULT_MODEL,
@@ -81,3 +82,41 @@ def test_message_text_ignores_nontext_responses_blocks():
     assert get_message_text(message) == "review JSON"
     assert get_message_text("plain response") == "plain response"
     assert get_message_text(object()) == ""
+
+
+def test_truncated_response_is_not_treated_as_valid_text():
+    import pytest
+
+    truncated = AIMessage(
+        content='{"plausible": true}',
+        response_metadata={
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+        },
+    )
+    with pytest.raises(OutputLimitError):
+        get_message_text(truncated)
+
+
+def test_structured_selector_does_not_accept_truncated_raw_response():
+    import pytest
+    from langgraph_system_generator.generator.agents.architecture_selector import (
+        ArchitectureSelector,
+    )
+
+    truncated = AIMessage(
+        content="{}",
+        response_metadata={
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+        },
+    )
+    selector = object.__new__(ArchitectureSelector)
+    with pytest.raises(OutputLimitError):
+        selector._coerce_selection_payload(
+            {
+                "raw": truncated,
+                "parsed": {"architecture_type": "router"},
+                "parsing_error": None,
+            }
+        )

@@ -41,6 +41,20 @@ def test_new_durable_request_snapshots_luna_and_legacy_default_remains():
     assert GenerationRequestEnvelope(prompt=request.prompt).model == "gpt-4o-mini"
 
 
+def test_durable_envelope_validates_and_preserves_reasoning():
+    request = server.GenerationRequest(
+        prompt="Model probe", model="gpt-6.2-sol", reasoning_effort="high", max_tokens=128000
+    )
+    result = envelope(request, request.prompt)
+    assert (result.reasoning_effort, result.max_tokens) == ("high", 128000)
+    invalid = request.model_copy(update={"reasoning_effort": "none"})
+    with pytest.raises(JobError, match="unsupported_reasoning_effort"):
+        envelope(invalid, invalid.prompt)
+    legacy = request.model_copy(update={"model": "legacy", "reasoning_effort": None, "max_tokens": 32769})
+    with pytest.raises(JobError, match="invalid_max_tokens"):
+        envelope(legacy, legacy.prompt)
+
+
 @pytest.fixture
 def harness(store, identity, monkeypatch, tmp_path):
     backend, clock = store

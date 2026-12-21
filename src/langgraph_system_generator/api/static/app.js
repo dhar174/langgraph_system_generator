@@ -79,6 +79,77 @@ const modelSelect = document.getElementById('model');
 const customEndpointGroup = document.getElementById('customEndpointGroup');
 const customModelInput = document.getElementById('customModel');
 const customEndpointInput = document.getElementById('customEndpoint');
+const reasoningSelect = document.getElementById('reasoningEffort');
+const reasoningHelp = document.getElementById('reasoningHelp');
+const capabilitiesStatus = document.getElementById('modelCapabilitiesStatus');
+const maxTokensInput = document.getElementById('maxTokens');
+let modelCapabilities = null;
+let modelCapabilitiesLoading = true;
+let pendingHistoryReasoning = null;
+
+function selectedModelProfile() {
+    if (!modelCapabilities) return null;
+    const isOverride = modelSelect.value === 'custom';
+    if (isOverride && customEndpointInput.value.trim()) return null;
+    const model = isOverride ? customModelInput.value.trim() :
+        (modelSelect.value || modelCapabilities.default_model);
+    return modelCapabilities.models.find((profile) => profile.id === model) || null;
+}
+
+function refreshModelControls(savedEffort = reasoningSelect.value) {
+    const profile = selectedModelProfile();
+    reasoningSelect.replaceChildren();
+    const defaultOption = document.createElement('option');
+    defaultOption.value = '';
+    defaultOption.textContent = profile && profile.default_reasoning_effort
+        ? `Notebook Foundry default (${profile.default_reasoning_effort === 'low' ? 'Low' : profile.default_reasoning_effort})` : 'Provider default';
+    reasoningSelect.appendChild(defaultOption);
+    if (profile) {
+        profile.reasoning_efforts.forEach((effort) => {
+            const option = document.createElement('option');
+            option.value = effort;
+            option.textContent = {none: 'None', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max'}[effort] || effort;
+            reasoningSelect.appendChild(option);
+        });
+    }
+    const validEffort = !savedEffort || (profile && profile.reasoning_efforts.includes(savedEffort));
+    reasoningSelect.value = validEffort ? (savedEffort || '') : '';
+    reasoningSelect.disabled = !profile;
+    temperatureSlider.disabled = Boolean(profile);
+    maxTokensInput.max = String(profile ? profile.max_output_tokens : 32768);
+    reasoningHelp.textContent = !validEffort
+        ? 'The previous reasoning effort is unavailable for this model and was cleared.'
+        : (profile ? 'Omit to use the displayed default. Reasoning tokens count toward the per-response output limit.'
+            : 'Effort selection is unavailable for this model or provider.');
+}
+
+async function loadModelCapabilities() {
+    try {
+        const response = await fetch('/model-capabilities');
+        if (!response.ok) throw new Error('Capabilities unavailable');
+        const data = await response.json();
+        if (!data || !Array.isArray(data.models) || typeof data.default_model !== 'string' ||
+            data.models.some((profile) => !profile || typeof profile.id !== 'string' ||
+                typeof profile.label !== 'string' || !Array.isArray(profile.reasoning_efforts) ||
+                !Number.isInteger(profile.max_output_tokens))) throw new Error('Invalid capabilities');
+        modelCapabilities = data;
+        const group = document.getElementById('openaiModelOptions');
+        group.replaceChildren();
+        data.models.forEach((profile) => {
+            const option = document.createElement('option');
+            option.value = profile.id;
+            option.textContent = profile.label;
+            group.appendChild(option);
+        });
+        capabilitiesStatus.textContent = `Server default: ${data.default_model}.`;
+    } catch (error) {
+        modelCapabilities = null;
+        capabilitiesStatus.textContent = 'Model capabilities unavailable. Server default and exact model identifiers remain available.';
+    }
+    modelCapabilitiesLoading = false;
+    refreshModelControls(pendingHistoryReasoning === null ? reasoningSelect.value : pendingHistoryReasoning);
+    pendingHistoryReasoning = null;
+}
 
 // Theme toggle
 const themeToggle = document.getElementById('themeToggle');
@@ -124,7 +195,12 @@ modelSelect.addEventListener('change', (e) => {
     customModelInput.required = showModelOverride;
     customModelInput.disabled = !showModelOverride;
     customEndpointInput.disabled = !showModelOverride;
+    pendingHistoryReasoning = null;
+    refreshModelControls();
 });
+customModelInput.addEventListener('input', () => { pendingHistoryReasoning = null; refreshModelControls(); });
+customEndpointInput.addEventListener('input', () => { pendingHistoryReasoning = null; refreshModelControls(); });
+loadModelCapabilities();
 
 // Sync HTML attributes with JavaScript constants on page load
 if (promptTextarea) {
@@ -971,6 +1047,11 @@ async function resolveServerCapabilities() {
 form.addEventListener('submit', async (e) => {
     e.preventDefault();
 
+    if (modelCapabilitiesLoading && pendingHistoryReasoning !== null) {
+        showError('Model capabilities are still loading. Wait before submitting the restored reasoning setting.');
+        return;
+    }
+
     const formData = new FormData(form);
     const formats = [];
     const formatCheckboxes = document.querySelectorAll('input[name="formats"]:checked');
@@ -1003,6 +1084,8 @@ form.addEventListener('submit', async (e) => {
 
     const maxTokens = formData.get('maxTokens');
     if (maxTokens) data.max_tokens = parseInt(maxTokens);
+    const reasoningEffort = formData.get('reasoningEffort');
+    if (reasoningEffort) data.reasoning_effort = reasoningEffort;
 
     const agentType = formData.get('agentType');
     if (agentType) data.agent_type = agentType;
@@ -1294,6 +1377,12 @@ function rerunFromHistory(entry) {
     customModelInput.value = useModelOverride ? savedModel : '';
     customEndpointInput.value = data.custom_endpoint || '';
     modelSelect.dispatchEvent(new Event('change'));
+    if (modelCapabilitiesLoading && data.reasoning_effort) {
+        pendingHistoryReasoning = data.reasoning_effort;
+        reasoningHelp.textContent = 'Restoring the saved reasoning effort when model capabilities load.';
+    } else {
+        refreshModelControls(data.reasoning_effort || '');
+    }
     
     if (data.temperature !== undefined) {
         const tempSlider = document.getElementById('temperature');
@@ -1301,9 +1390,7 @@ function rerunFromHistory(entry) {
         document.getElementById('tempValue').textContent = data.temperature;
     }
     
-    if (data.max_tokens) {
-        document.getElementById('maxTokens').value = data.max_tokens;
-    }
+    document.getElementById('maxTokens').value = data.max_tokens || '';
     
     if (data.agent_type) {
         document.getElementById('agentType').value = data.agent_type;

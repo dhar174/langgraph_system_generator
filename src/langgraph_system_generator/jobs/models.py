@@ -4,6 +4,7 @@ from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from langgraph_system_generator.utils.model_compatibility import MAX_REQUEST_OUTPUT_TOKENS
 
 
 class Record(BaseModel):
@@ -41,7 +42,8 @@ class GenerationRequestEnvelope(Record):
         tuple[Literal["ipynb", "html", "markdown", "pdf", "docx", "zip"], ...] | None
     ) = Field(default=None, max_length=6)
     temperature: float | None = Field(default=None, ge=0, le=2)
-    max_tokens: int | None = Field(default=None, ge=1, le=32768)
+    max_tokens: int | None = Field(default=None, ge=1, le=MAX_REQUEST_OUTPUT_TOKENS)
+    reasoning_effort: str | None = Field(default=None, max_length=16)
     messages: tuple["RequirementsTurn", ...] = Field(default=(), max_length=50)
 
 

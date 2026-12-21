@@ -11,9 +11,89 @@ clicking the button actually changes panel visibility at runtime.
 """
 
 from pathlib import Path
+import shutil
+import subprocess
 
 from bs4 import BeautifulSoup
 from langgraph_system_generator.utils.model_compatibility import RETIRED_OPENAI_MODELS
+
+
+def test_model_controls_execute_with_server_profiles_and_stale_history():
+    node = shutil.which("node")
+    if not node:
+        import pytest
+        pytest.skip("Node required for browser control harness")
+    source = Path(__file__).parents[2] / "src/langgraph_system_generator/api/static/app.js"
+    script = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+class Element {
+  constructor() { this.children = []; this.value = ''; this.style = {}; this.disabled = false; }
+  replaceChildren() { this.children = []; }
+  appendChild(item) { this.children.push(item); }
+  dispatchEvent() { context.refreshModelControls(); }
+  scrollIntoView() {}
+  remove() {}
+}
+const ids = {};
+for (const id of ['openaiModelOptions','prompt','mode','outputDir','temperature','tempValue','maxTokens','agentType','historyCard']) ids[id] = new Element();
+const modelSelect = new Element(), customModelInput = new Element(), customEndpointInput = new Element();
+const reasoningSelect = new Element(), reasoningHelp = new Element(), capabilitiesStatus = new Element();
+Object.defineProperty(modelSelect, 'options', {get: () => [{value:''}, ...ids.openaiModelOptions.children, {value:'custom'}]});
+const profiles = [
+  {id:'gpt-6-luna', label:'Luna', reasoning_efforts:['none','low','medium','high','xhigh','max'], default_reasoning_effort:'low', max_output_tokens:128000},
+  {id:'gpt-6.2-sol', label:'Sol', reasoning_efforts:['low','medium','high','xhigh','max'], default_reasoning_effort:null, max_output_tokens:128000}
+];
+const context = {
+  document: {createElement: () => new Element(), getElementById: id => ids[id], querySelectorAll: () => [], body: new Element()},
+  modelSelect, customModelInput, customEndpointInput, reasoningSelect, reasoningHelp, capabilitiesStatus,
+  maxTokensInput: ids.maxTokens, temperatureSlider: ids.temperature, modelCapabilities:null,
+  modelCapabilitiesLoading:true, pendingHistoryReasoning:null,
+  form: new Element(), Event: class {}, setTimeout() {},
+  fetch: async () => ({ok:true, json:async () => ({default_model:'gpt-6-luna', models:profiles})}),
+};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('function selectedModelProfile()'), source.indexOf('// Theme toggle')), context);
+vm.runInContext(source.slice(source.indexOf('function rerunFromHistory('), source.indexOf('// History toggle button')), context);
+(async () => {
+  context.rerunFromHistory({fullData:{prompt:'test',model:'gpt-6.2-sol',reasoning_effort:'xhigh'}});
+  assert.equal(context.pendingHistoryReasoning, 'xhigh');
+  await context.loadModelCapabilities();
+  assert.equal(reasoningSelect.value, 'xhigh');
+  modelSelect.value = '';
+  context.refreshModelControls('');
+  assert.equal(ids.openaiModelOptions.children.length, 2);
+  assert.equal(reasoningSelect.children[0].textContent, 'Notebook Foundry default (Low)');
+  assert.equal(ids.maxTokens.max, '128000');
+  assert.equal(ids.temperature.disabled, true);
+  assert.equal(reasoningSelect.children.find(x => x.value === 'xhigh').textContent, 'Extra high');
+  reasoningSelect.value = 'none';
+  modelSelect.value = 'gpt-6.2-sol';
+  context.refreshModelControls();
+  assert.equal(reasoningSelect.value, '');
+  assert(reasoningHelp.textContent.includes('was cleared'));
+  assert.equal(reasoningSelect.children[0].textContent, 'Provider default');
+  context.rerunFromHistory({fullData:{prompt:'test',model:'gpt-6.2-sol',reasoning_effort:'none',max_tokens:4000}});
+  assert.equal(reasoningSelect.value, '');
+  assert(reasoningHelp.textContent.includes('was cleared'));
+  context.rerunFromHistory({fullData:{prompt:'test',model:'gpt-6.2-sol',reasoning_effort:'xhigh'}});
+  assert.equal(reasoningSelect.value, 'xhigh');
+  assert.equal(ids.maxTokens.value, '');
+  context.rerunFromHistory({fullData:{prompt:'test',model:'retired-or-unlisted',reasoning_effort:'high'}});
+  assert.equal(modelSelect.value, 'custom');
+  assert.equal(customModelInput.value, 'retired-or-unlisted');
+  assert.equal(reasoningSelect.value, '');
+  assert(reasoningHelp.textContent.includes('was cleared'));
+  context.fetch = async () => {throw Error('offline')};
+  await context.loadModelCapabilities();
+  assert(capabilitiesStatus.textContent.includes('Server default and exact model identifiers remain available'));
+  assert.equal(reasoningSelect.disabled, true);
+  console.log('model controls and stale history verified');
+})().catch(error => {console.error(error); process.exitCode=1});
+"""
+    result = subprocess.run([node, "-e", script, str(source)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "verified" in result.stdout
 
 
 def test_advanced_options_html_structure():
@@ -70,16 +150,9 @@ def test_advanced_options_html_structure():
     }
     assert model_options[""] == "Server default"
     assert RETIRED_OPENAI_MODELS.isdisjoint(model_options)
-    expected_openai_models = {
-        "gpt-6-luna": "GPT-6 Luna (Low reasoning)",
-        "gpt-5.5": "GPT-5.5 (Latest flagship)",
-        "gpt-5.4": "GPT-5.4 (Current balanced)",
-        "gpt-5.4-mini": "GPT-5.4 Mini (Current cost-effective)",
-        "gpt-5.4-nano": "GPT-5.4 Nano (Current fastest)",
-        "gpt-5.2": "GPT-5.2 (Previous flagship)",
-    }
-    for value, label in expected_openai_models.items():
-        assert model_options.get(value) == label, f"Missing current model option: {value}"
+    assert soup.find(id="openaiModelOptions") is not None
+    assert soup.find(id="reasoningEffort").has_attr("disabled")
+    assert "Provider default" in soup.find(id="maxTokens").get("placeholder")
 
     max_tokens_input = soup.find(id="maxTokens")
     assert max_tokens_input is not None, "Missing maxTokens input"

@@ -294,6 +294,24 @@ async def test_requirements_analyst_parsing(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_requirements_analyst_reports_output_limit_fallback(monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    mock_llm = MagicMock()
+    mock_llm.ainvoke = AsyncMock(return_value=AIMessage(
+        content='{"constraints": [{"type": "goal", "value": "partial", "priority": 5}]}',
+        response_metadata={"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+    ))
+    monkeypatch.setattr(requirements_analyst, "ChatOpenAI", lambda **kwargs: mock_llm)
+    analyst = requirements_analyst.RequirementsAnalyst()
+    result = await analyst.analyze("Real goal")
+    assert result.feedback.fallback_used
+    assert "OutputLimitError" in result.feedback.fallback_reason
+    assert "output token limit" in result.feedback.fallback_reason
+    assert result.constraints[0].value == "Real goal"
+
+
+@pytest.mark.asyncio
 async def test_requirements_analyst_fallback_truncates_prompt_on_bad_json(
     monkeypatch,
     caplog: pytest.LogCaptureFixture,
@@ -537,11 +555,15 @@ async def test_architecture_selector_uses_strict_structured_output(monkeypatch):
     class StructuredLLM:
         async def ainvoke(self, messages):
             captured["message_count"] = len(messages)
-            return ArchitectureSelectionResult(
-                architecture_type="router",
-                patterns={"primary": "router", "secondary": []},
-                justification="A router is sufficient for this prompt.",
-            )
+            return {
+                "raw": types.SimpleNamespace(content=""),
+                "parsed": ArchitectureSelectionResult(
+                    architecture_type="router",
+                    patterns={"primary": "router", "secondary": []},
+                    justification="A router is sufficient for this prompt.",
+                ),
+                "parsing_error": None,
+            }
 
     class StrictLLM:
         def __init__(self, *_args, **_kwargs):
@@ -566,8 +588,28 @@ async def test_architecture_selector_uses_strict_structured_output(monkeypatch):
     assert result.architecture_type == "router"
     assert result.feedback.fallback_used is False
     assert captured["schema"] is ArchitectureSelectionResult
-    assert captured["kwargs"] == {"method": "json_schema", "strict": True}
+    assert captured["kwargs"] == {"method": "json_schema", "strict": True, "include_raw": True}
     assert captured["message_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_architecture_selector_reports_structured_output_limit(monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    response = AIMessage(
+        content="{}",
+        response_metadata={"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+    )
+    structured = types.SimpleNamespace(ainvoke=AsyncMock(return_value={
+        "raw": response, "parsed": {"architecture_type": "router"}, "parsing_error": None,
+    }))
+    client = types.SimpleNamespace(with_structured_output=lambda *args, **kwargs: structured)
+    monkeypatch.setattr(architecture_selector, "ChatOpenAI", lambda **kwargs: client)
+    selector = architecture_selector.ArchitectureSelector()
+    result = await selector.select_architecture([Constraint(type="goal", value="Route requests", priority=5)], [])
+    assert result.feedback.fallback_used
+    assert "output token limit" in result.feedback.fallback_reason
+    assert structured.ainvoke.await_count == 1
 
 
 @pytest.mark.asyncio

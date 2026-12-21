@@ -29,6 +29,7 @@ from langgraph_system_generator.generator.state import (
     DocsRetrievalFeedback,
 )
 from langgraph_system_generator.generator.utils import (
+    OutputLimitError,
     extract_json_from_llm_response,
     get_message_text,
 )
@@ -209,6 +210,7 @@ Recommend the best architecture."""
                 ArchitectureSelectionResult,
                 method="json_schema",
                 strict=True,
+                include_raw=True,
             )
         except (NotImplementedError, TypeError, ValueError) as exc:
             logger.debug(
@@ -249,6 +251,8 @@ Recommend the best architecture."""
                     payload,
                     docs_considered=docs_considered,
                 )
+            except OutputLimitError:
+                raise
             except (ValueError, KeyError, TypeError, ValidationError) as exc:
                 validation_errors.append(safe_exception_summary(exc))
 
@@ -260,6 +264,11 @@ Recommend the best architecture."""
     def _coerce_selection_payload(self, result: Any) -> Any:
         """Convert structured-output responses into the normal selection payload."""
 
+        if isinstance(result, dict) and "raw" in result:
+            get_message_text(result["raw"])
+            if result.get("parsing_error") is not None or result.get("parsed") is None:
+                raise ValueError("Structured architecture response was invalid.")
+            result = result["parsed"]
         if isinstance(result, ArchitectureSelectionResult):
             return result.model_dump()
         if hasattr(result, "model_dump"):

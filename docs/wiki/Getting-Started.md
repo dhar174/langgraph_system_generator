@@ -218,8 +218,8 @@ Supported `--agent-type` values are `router`, `subagents`, `hybrid`, and
 `autoagent`. The experimental `deepagents` architecture is also available as an
 explicit opt-in.
 
-Use the REST API for request-scoped `model`, `custom_endpoint`, `temperature`,
-or `max_tokens` overrides.
+Use CLI flags for model, endpoint, reasoning effort, and output-token overrides;
+the REST API additionally supports a request-scoped temperature override.
 
 ## Understanding The Generated Notebook
 
