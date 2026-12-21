@@ -3170,7 +3170,11 @@ graph = workflow.compile(checkpointer=memory)"""
             parts.append(notebook_plan.title)
             parts.extend(notebook_plan.sections)
             parts.extend(notebook_plan.patterns_used)
-        parts.extend(str(value) for value in workflow_design.values() if value)
+        parts.extend(
+            str(value)
+            for key, value in workflow_design.items()
+            if key != "_generation_intent" and value
+        )
         for node in workflow_design.get("nodes", []) or []:
             if isinstance(node, dict):
                 parts.extend(

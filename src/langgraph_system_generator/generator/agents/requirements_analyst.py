@@ -105,9 +105,9 @@ class RequirementsAnalyst:
                 '    "inferred_strategy": {"value": null, "status": "unknown", "source": null}\n'
                 '  }\n'
                 "}\n\n"
-                'FACT is {"value": "short description or null", "status": "explicit|assumed|ambiguous|unknown|unavailable", "source": {"role": "user|assistant|system", "turn": 1} or null}.\n'
+                'FACT is {"value": "short description or null", "status": "explicit|assumed|ambiguous|unknown|unavailable", "source": {"role": "user|assistant|system|request_summary", "turn": 1} or null}.\n'
                 'FACTS is {"items": [FACT], "status": "explicit|assumed|ambiguous|unknown|unavailable"}; use [] for unknown or unavailable.\n'
-                "Use at most 12 items per list and 300 characters per value. Only mark user-specified facts explicit and cite their actual 1-based dialog turn; do not include credentials or raw dialog.\n"
+                "Use at most 12 items per list and 300 characters per value. Only mark free-text facts explicit when their value appears verbatim in the cited user turn; use assumed for paraphrases. Do not include credentials or raw dialog.\n"
                 "Use runtime_kind application, notebook_authoring, or unknown. Separate the notebook deliverable from what its application does at runtime. An assistant that generates notebooks is a different runtime objective.\n"
                 "The generated runtime's credential need is separate from the generation provider: value must be required or not_required; use status unknown and null when not specified. Do not infer an architecture from the word notebook.\n"
                 "Rules:\n"
@@ -395,13 +395,34 @@ class RequirementsAnalyst:
         messages: Sequence[Mapping[str, Any] | str | Any],
         *,
         existing_constraints: Sequence[Constraint] | None = None,
+        prompt_summary: str | None = None,
     ) -> RequirementsAnalysis:
-        """Extract and refine constraints from a multi-turn requirements dialog."""
+        """Extract constraints from the dialog and use the summary only for intent."""
 
         normalized_messages = self._normalize_dialog_messages(messages)
         dialog_text = self._dialog_to_prompt(normalized_messages)
         if not dialog_text:
-            return await self.analyze("")
+            analysis = await self.analyze("")
+            if prompt_summary:
+                intent = normalize_generation_intent(
+                    prompt_summary, messages, unavailable=True
+                )
+                return analysis.model_copy(update={"generation_intent": intent})
+            return analysis
+
+        summary_note = ""
+        if prompt_summary and not any(
+            message["role"] == "user" and message["content"] == prompt_summary.strip()
+            for message in normalized_messages
+        ):
+            summary_note = (
+                "\n\nSeparate request summary for intent only (not a dialog turn):\n"
+                f"{prompt_summary}\n"
+                "Use this only to interpret intent, never to add or alter constraints. "
+                "Actual user dialog turns take precedence on conflict. "
+                "If cited, its role is request_summary and its turn is "
+                f"{len(normalized_messages) + 1}; it is not user-turn provenance."
+            )
 
         prior_payload = [
             constraint.model_dump(mode="json")
@@ -414,6 +435,7 @@ class RequirementsAnalyst:
                 "Prior constraints already accepted by the generator:\n"
                 f"{json.dumps(prior_payload, indent=2)}\n\n"
                 "Return the full refined constraint set that should drive generation."
+                f"{summary_note}"
             )
         )
         response = await self.llm.ainvoke(
@@ -463,7 +485,7 @@ class RequirementsAnalyst:
             constraint_changes=changes,
         )
         intent = normalize_generation_intent(
-            "",
+            prompt_summary or "",
             normalized_messages,
             payload=constraints_data.get("intent") if isinstance(constraints_data, dict) else None,
             unavailable=not isinstance(constraints_data, dict) or constraints_data.get("intent") is None,

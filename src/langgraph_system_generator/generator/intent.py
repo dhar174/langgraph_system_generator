@@ -24,7 +24,7 @@ class IntentSource(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     role: Literal[
-        "user", "assistant", "system", "request_option", "legacy_prompt", "unknown"
+        "user", "assistant", "system", "request_option", "request_summary", "unknown"
     ] = "unknown"
     turn: int = Field(default=1, ge=1, le=10000)
 
@@ -105,8 +105,15 @@ class GenerationIntent(BaseModel):
 
     @model_validator(mode="after")
     def validate_runtime_kind(self) -> GenerationIntent:
-        if self.runtime_kind != "unknown" and not self.application_objective.source:
-            raise ValueError("runtime classification requires objective provenance")
+        objective = self.application_objective
+        if self.runtime_kind != "unknown" and (
+            objective.status not in {"explicit", "assumed"}
+            or not objective.source
+            or objective.source.role not in {"user", "request_summary"}
+        ):
+            raise ValueError(
+                "runtime classification requires a known, attributable objective"
+            )
         return self
 
 
@@ -142,13 +149,72 @@ def _turns(
         if text.strip():
             turns.append((role if role in _ALLOWED_ROLES else "unknown", text))
     if not turns:
-        return [("user", prompt)]
-    if prompt.strip() and not any(role == "user" for role, _ in turns):
-        turns.append(("legacy_prompt", prompt))
+        return [("request_summary" if messages else "user", prompt)]
+    if prompt.strip() and not any(
+        role == "user" and text.strip() == prompt.strip() for role, text in turns
+    ):
+        turns.append(("request_summary", prompt))
     return turns
 
 
-def _safe_fact(raw: Any, turns: list[tuple[str, str]]) -> dict[str, Any]:
+def _unquoted(text: str) -> str:
+    """Mask quoted examples without shifting offsets used for negation checks."""
+    pattern = r"[\"“][^\"”\n]*[\"”]|`[^`\n]*`|(?<!\w)'[^'\n]*'(?!\w)"
+    return re.sub(pattern, lambda match: " " * len(match.group(0)), text)
+
+
+def _positive_match(pattern: str, text: str) -> re.Match[str] | None:
+    text = _unquoted(text)
+    for match in re.finditer(pattern, text, re.IGNORECASE):
+        prefix = re.split(
+            r"[.;!?\n]", text[max(0, match.start() - 90) : match.start()]
+        )[-1]
+        if not re.search(
+            r"\b(?:no|not|never|without|avoid|exclude|rather than|instead of)\b[^,.;!?]{0,55}$",
+            prefix,
+            re.IGNORECASE,
+        ):
+            return match
+    return None
+
+
+def _credential_supported(value: str | None, text: str) -> bool:
+    if value == "not_required":
+        patterns = (
+            r"\bcredential[- ]free\s+(?:router|graph|application|app|notebook)\b",
+            r"\b(?:runtime|notebook|application|app|graph)\b[^.;!?]{0,60}\b(?:no|without)\s+(?:credentials?|api keys?)\b",
+            r"\b(?:no|without)\s+(?:credentials?|api keys?)\b[^.;!?]{0,60}\b(?:at|for|in)\s+(?:the\s+)?(?:notebook\s+)?runtime\b",
+        )
+    elif value == "required":
+        patterns = (
+            r"\b(?:runtime|notebook|application|app|graph)\b[^.;!?]{0,45}\b(?:requires?|needs?)\s+(?:credentials?|api keys?)\b",
+            r"\b(?:credentials?|api keys?)\s+(?:are\s+)?required\s+(?:at|for|in)\s+(?:the\s+)?(?:notebook\s+)?runtime\b",
+        )
+    else:
+        return False
+    for pattern in patterns:
+        match = _positive_match(pattern, text)
+        if match and not re.search(
+            r"\b(?:not|never|doesn't|don't|isn't|can't)\b",
+            match.group(0),
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _literal_supported(value: str | None, text: str) -> bool:
+    normalized_value = " ".join((value or "").split())
+    normalized_text = " ".join(_unquoted(text).split())
+    return bool(
+        normalized_value
+        and _positive_match(re.escape(normalized_value), normalized_text)
+    )
+
+
+def _safe_fact(
+    raw: Any, turns: list[tuple[str, str]], *, field: str | None = None
+) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise TypeError("intent fact must be an object")
     fact = dict(raw)
@@ -164,11 +230,27 @@ def _safe_fact(raw: Any, turns: list[tuple[str, str]]) -> dict[str, Any]:
         fact["truncated"] = fact.get("truncated", False) or len(value) > 300
         fact["value"] = value[:300]
     source = fact.get("source")
+    source_text = ""
     if source is not None:
         parsed = IntentSource.model_validate(source)
         if parsed.turn > len(turns) or parsed.role != turns[parsed.turn - 1][0]:
             raise ValueError("intent source does not match a dialog turn")
         fact["source"] = parsed
+        source_text = turns[parsed.turn - 1][1]
+    if field == "runtime_credential_need" and fact.get("status") in {
+        "explicit",
+        "assumed",
+    }:
+        if not _credential_supported(fact.get("value"), source_text):
+            fact = {"status": "unknown"}
+        elif fact.get("status") == "explicit" and (not source or parsed.role != "user"):
+            fact["status"] = "assumed"
+    elif fact.get("status") == "explicit" and (
+        not source
+        or parsed.role != "user"
+        or not _literal_supported(fact.get("value"), source_text)
+    ):
+        fact["status"] = "assumed"
     return IntentFact.model_validate(fact).model_dump(mode="json")
 
 
@@ -178,42 +260,66 @@ def _safe_list(raw: Any, turns: list[tuple[str, str]]) -> dict[str, Any]:
     items = raw.get("items", [])
     if not isinstance(items, list) or len(items) > 12:
         raise ValueError("intent list exceeds its bound")
-    return IntentFacts.model_validate(
-        {
-            "status": raw.get("status", "unknown"),
-            "items": [_safe_fact(item, turns) for item in items],
-        }
-    ).model_dump(mode="json")
+    facts = [_safe_fact(item, turns) for item in items]
+    status = raw.get("status", "unknown")
+    if status == "explicit" and any(item["status"] != "explicit" for item in facts):
+        status = "assumed"
+    return IntentFacts.model_validate({"status": status, "items": facts}).model_dump(
+        mode="json"
+    )
 
 
 def _deterministic_payload(
     turns: list[tuple[str, str]], unavailable: bool
 ) -> dict[str, Any]:
-    """Conservative fallback: recognize simple wording, otherwise say unknown."""
+    """Use the summary as a baseline, then apply recognized real-user refinements."""
     result: dict[str, Any] = {"runtime_kind": "unknown"}
-    users = [
-        (i, role, text)
-        for i, (role, text) in enumerate(turns, 1)
-        if role in {"user", "legacy_prompt"}
-    ]
-    # Later user turns refine earlier ones; assistant wording is not user intent.
-    for turn, role, text in users:
+    indexed = list(enumerate(turns, 1))
+    relevant = [item for item in indexed if item[1][0] == "request_summary"]
+    relevant += [item for item in indexed if item[1][0] == "user"]
+    for turn, (role, text) in relevant:
         source = {"role": role, "turn": turn}
-        if re.search(
-            r"\bcredential[- ]free\s+(?:router|graph|application|app|notebook)\b",
-            text,
-            re.IGNORECASE,
-        ):
+        if _credential_supported("not_required", text):
             result["runtime_credential_need"] = {
                 "value": "not_required",
                 "status": "explicit" if role == "user" else "assumed",
                 "source": source,
             }
-        if re.search(
+        elif _credential_supported("required", text):
+            result["runtime_credential_need"] = {
+                "value": "required",
+                "status": "explicit" if role == "user" else "assumed",
+                "source": source,
+            }
+        # A direct retraction by a later user supersedes a notebook summary,
+        # even if the replacement deliverable is outside this narrow classifier.
+        retracts_notebook = _positive_match(
+            r"\b(?:no|without|not)\s+(?:an?\s+|the\s+)?(?:[a-z-]+\s+){0,3}notebooks?\b"
+            r"|\b(?:do not|don't|never)\s+(?:create|make|build|use|provide)\s+(?:an?\s+|the\s+)?(?:[a-z-]+\s+){0,3}notebooks?\b",
+            text,
+        )
+        if retracts_notebook:
+            result["runtime_kind"] = "unknown"
+            result["artifact_kind"] = {"status": "ambiguous", "source": source}
+            result["application_objective"] = {"status": "ambiguous", "source": source}
+        author = _positive_match(
             r"\b(?:assistant|agent|tool|system)\b.{0,100}\b(?:generat\w*|creat\w*|build\w*|author\w*)\b.{0,80}\bnotebooks?\b",
             text,
-            re.IGNORECASE,
+        )
+        application = _positive_match(
+            r"\b(?:create|make|build|design)\s+(?:an?\s+|the\s+)?([^.!?\n]{1,180}?)\s+notebook\b",
+            text,
+        )
+        if (
+            author
+            and application
+            and application.start() <= author.start() < application.end()
         ):
+            application = None
+        if author and application:
+            result["runtime_kind"] = "unknown"
+            result["application_objective"] = {"status": "ambiguous", "source": source}
+        elif author:
             result["runtime_kind"] = "notebook_authoring"
             result["artifact_kind"] = {
                 "value": "notebook",
@@ -225,31 +331,90 @@ def _deterministic_payload(
                 "status": "assumed",
                 "source": source,
             }
-        else:
-            match = re.search(
-                r"\b(?:create|make|build|design)\s+(?:an?\s+|the\s+)?([^.!?\n]{1,180}?)\s+notebook\b",
-                text,
-                re.IGNORECASE,
-            )
-            if match:
-                result["artifact_kind"] = {
-                    "value": "notebook",
-                    "status": "explicit" if role == "user" else "assumed",
-                    "source": source,
-                }
-                description = _sanitize_text_credentials(match.group(1)).strip()
-                result["runtime_kind"] = "application"
-                result["application_objective"] = {
-                    "value": f"Use the notebook for {description}"[:300],
-                    "status": "assumed",
-                    "source": source,
-                }
+        elif application:
+            description = _sanitize_text_credentials(application.group(1)).strip()
+            if not re.search(r"\w", description):
+                if "application_objective" in result:
+                    result["runtime_kind"] = "unknown"
+                    result["application_objective"] = {
+                        "status": "ambiguous",
+                        "source": source,
+                    }
+                continue
+            result["artifact_kind"] = {
+                "value": "notebook",
+                "status": "explicit" if role == "user" else "assumed",
+                "source": source,
+            }
+            result["runtime_kind"] = "application"
+            result["application_objective"] = {
+                "value": f"Use the notebook for {description}"[:300],
+                "status": "assumed",
+                "source": source,
+            }
     if unavailable:
         for field in _FACT_FIELDS:
             result.setdefault(field, {"status": "unavailable"})
         for field in _LIST_FIELDS:
             result.setdefault(field, {"status": "unavailable"})
     return result
+
+
+def _merge_model_intent(
+    data: dict[str, Any], turns: list[tuple[str, str]]
+) -> dict[str, Any]:
+    """Keep attributable model facts while applying recognized user refinements."""
+    fallback = _deterministic_payload(turns, False)
+    for field in (*_FACT_FIELDS, *_LIST_FIELDS):
+        current = data.get(field)
+        candidate = fallback.get(field)
+        if candidate and (
+            not current or current.get("status") in {"unknown", "unavailable"}
+        ):
+            data[field] = candidate
+    objective = data.get("application_objective") or {}
+    source = objective.get("source") or {}
+    fallback_objective = fallback.get("application_objective") or {}
+    fallback_source = fallback_objective.get("source") or {}
+    if objective.get("status") == "ambiguous":
+        data["runtime_kind"] = "unknown"
+        return data
+    kind = data.get("runtime_kind", "unknown")
+    source_turn = source.get("turn", 0)
+    source_role = source.get("role")
+    grounded = (
+        source_role in {"user", "request_summary"}
+        and 0 < source_turn <= len(turns)
+        and objective.get("status") in {"explicit", "assumed"}
+        and _literal_supported(objective.get("value"), turns[source_turn - 1][1])
+    )
+    newer_user = fallback_source.get("role") == "user" and (
+        source_role != "user" or fallback_source.get("turn", 0) >= source_turn
+    )
+    generic_user = (
+        fallback_source.get("role") == "request_summary"
+        and source_role == "user"
+        and not _deterministic_payload(
+            [("user", turns[source_turn - 1][1])], False
+        ).get("application_objective")
+    )
+    if fallback_objective and (
+        not grounded
+        or newer_user
+        and kind != fallback.get("runtime_kind", "unknown")
+        or generic_user
+    ):
+        data["application_objective"] = fallback_objective
+        data["runtime_kind"] = fallback.get("runtime_kind", "unknown")
+    elif not grounded:
+        data["runtime_kind"] = "unknown"
+    elif (
+        kind == "unknown"
+        and fallback.get("runtime_kind")
+        and objective.get("status") != "ambiguous"
+    ):
+        data["runtime_kind"] = fallback["runtime_kind"]
+    return data
 
 
 def normalize_generation_intent(
@@ -276,10 +441,11 @@ def normalize_generation_intent(
             }
             for field in _FACT_FIELDS:
                 if field in payload:
-                    data[field] = _safe_fact(payload[field], turns)
+                    data[field] = _safe_fact(payload[field], turns, field=field)
             for field in _LIST_FIELDS:
                 if field in payload:
                     data[field] = _safe_list(payload[field], turns)
+            data = _merge_model_intent(data, turns)
             # Validate before generating the identity.
             GenerationIntent.model_validate(
                 {

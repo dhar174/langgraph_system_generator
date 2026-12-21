@@ -80,7 +80,8 @@ def test_bounded_model_facts_include_provenance_ambiguity_and_truncation():
         "outputs": {"status": "ambiguous", "items": []},
         "runtime_credential_need": fact("not_required"),
     }
-    result = normalize_generation_intent(BUDGET, payload=payload)
+    source_text = ("x" * 301) + " monthly income in a credential-free notebook"
+    result = normalize_generation_intent(source_text, payload=payload)
     assert result.extraction == "model"
     assert len(result.application_objective.value) == 300
     assert result.application_objective.truncated is True
@@ -93,7 +94,8 @@ def test_bounded_model_facts_include_provenance_ambiguity_and_truncation():
     assert "monthly income" not in json.dumps(projection)
     payload["inputs"]["items"] *= 13
     assert (
-        normalize_generation_intent(BUDGET, payload=payload).extraction == "unavailable"
+        normalize_generation_intent(source_text, payload=payload).extraction
+        == "unavailable"
     )
 
 
@@ -113,7 +115,7 @@ def test_role_validation_and_conflicting_legacy_prompt_do_not_invent_user_intent
         BUDGET, [{"role": "assistant", "content": "Clarify."}]
     )
     assert fallback.artifact_kind.status == "assumed"
-    assert fallback.artifact_kind.source.role == "legacy_prompt"
+    assert fallback.artifact_kind.source.role == "request_summary"
 
 
 @pytest.mark.asyncio
@@ -183,7 +185,9 @@ async def test_dialog_model_provenance_and_requested_override_are_preserved():
     assert result["generation_intent"].inferred_strategy.status == "unknown"
     assert result["constraints"][0].value == "Budget notebook"
     message = llm.ainvoke.await_args.args[0][1].content
-    assert AUTHOR not in message
+    assert "user: " + AUTHOR not in message
+    assert "Separate request summary" in message
+    assert AUTHOR in message
 
 
 @pytest.mark.asyncio
@@ -277,8 +281,12 @@ async def test_manifest_projections_exclude_free_text_and_match_intake(
 ):
     secret = "SENTINEL-NOT-FOR-PUBLICATION"
     intent = normalize_generation_intent(
-        BUDGET, payload={"application_objective": fact(secret)}
+        BUDGET,
+        payload={
+            "inputs": {"status": "assumed", "items": [fact(secret, status="assumed")]}
+        },
     )
+    assert secret in intent.model_dump_json()
     state = cli._build_stub_result(BUDGET)
     state.update(user_prompt=BUDGET, generation_intent=intent)
     state["generation_context_pack"].generation_intent = intent
@@ -348,3 +356,221 @@ async def test_api_stub_and_package_stub_publish_the_same_intent(tmp_path, monke
         response.json()["manifest"]["generation_intent"]
         == direct["manifest"]["generation_intent"]
     )
+
+
+def test_request_summary_retains_base_objective_until_user_refines_it():
+    supplemental = [{"role": "user", "content": "Use local CSV files."}]
+    intent = normalize_generation_intent(BUDGET, supplemental)
+    assert intent.runtime_kind == "application"
+    assert "family budget" in intent.application_objective.value
+    assert intent.application_objective.source.role == "request_summary"
+    assert intent.application_objective.status == "assumed"
+    refined = normalize_generation_intent(
+        BUDGET, [*supplemental, {"role": "user", "content": AUTHOR}]
+    )
+    assert refined.runtime_kind == "notebook_authoring"
+    assert refined.application_objective.source.role == "user"
+    assert refined.application_objective.source.turn == 2
+    retracted = normalize_generation_intent(
+        BUDGET,
+        [
+            *supplemental,
+            {
+                "role": "user",
+                "content": "Do not create a budget notebook; build a dashboard.",
+            },
+        ],
+    )
+    assert retracted.runtime_kind == "unknown"
+    assert retracted.application_objective.status == "ambiguous"
+    assert retracted.application_objective.source.turn == 2
+
+
+@pytest.mark.parametrize(
+    ("prompt", "runtime", "objective_status"),
+    [
+        (
+            "Create a budget notebook, not an assistant that generates notebooks.",
+            "application",
+            "assumed",
+        ),
+        ('Explain "an assistant that generates notebooks".', "unknown", "unknown"),
+        ("Create a 'budget' notebook.", "unknown", "unknown"),
+        (
+            "Create a budget notebook and an assistant that generates notebooks.",
+            "unknown",
+            "ambiguous",
+        ),
+        (AUTHOR, "notebook_authoring", "assumed"),
+    ],
+)
+def test_offline_classifier_handles_negation_quotes_and_conflict(
+    prompt, runtime, objective_status
+):
+    intent = normalize_generation_intent(prompt)
+    assert intent.runtime_kind == runtime
+    assert intent.application_objective.status == objective_status
+
+
+def test_model_facts_are_grounded_and_credential_claims_need_runtime_evidence():
+    payload = {
+        "runtime_kind": "application",
+        "application_objective": fact("manufacture notebooks"),
+        "inputs": {"status": "explicit", "items": [fact("monthly income")]},
+        "runtime_credential_need": fact("not_required"),
+    }
+    intent = normalize_generation_intent(BUDGET, payload=payload)
+    assert (
+        intent.runtime_kind == "application"
+    )  # supported by deterministic budget wording
+    assert "family budget" in intent.application_objective.value
+    assert intent.inputs.status == "assumed"
+    assert intent.inputs.items[0].status == "assumed"
+    assert intent.runtime_credential_need.status == "unknown"
+    assert intent.runtime_credential_need.value is None
+    assert "manufacture notebooks" not in json.dumps(project_generation_intent(intent))
+
+    supported = normalize_generation_intent(
+        "Create a credential-free router.",
+        payload={"runtime_credential_need": fact("not_required")},
+    )
+    assert supported.runtime_credential_need.status == "explicit"
+    assert supported.runtime_credential_need.value == "not_required"
+    unsupported = normalize_generation_intent(
+        "Create a router, not a credential-free router.",
+        payload={"runtime_credential_need": fact("not_required")},
+    )
+    assert unsupported.runtime_credential_need.status == "unknown"
+    not_required = normalize_generation_intent(
+        "The notebook runtime does not require credentials.",
+        payload={"runtime_credential_need": fact("required")},
+    )
+    assert not_required.runtime_credential_need.status == "unknown"
+
+
+def test_unknown_objective_cannot_prove_a_runtime_kind():
+    payload = {
+        "runtime_kind": "notebook_authoring",
+        "application_objective": {
+            "value": None,
+            "status": "unknown",
+            "source": {"role": "user", "turn": 1},
+        },
+    }
+    intent = normalize_generation_intent("Please help.", payload=payload)
+    assert intent.runtime_kind == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_intake_retains_separate_summary_without_fabricating_dialog_turns():
+    turns = [{"role": "user", "content": "Use local CSV files."}]
+    payload = {
+        "constraints": [{"type": "runtime", "value": "Use local CSV files."}],
+        "intent": {},
+    }
+    llm = MagicMock()
+    llm.ainvoke = AsyncMock(return_value=MagicMock(content=json.dumps(payload)))
+    with patch(
+        "langgraph_system_generator.generator.agents.requirements_analyst.ChatOpenAI",
+        return_value=llm,
+    ):
+        result = await intake_node(
+            {"user_prompt": BUDGET, "requirements_messages": turns}
+        )
+    assert result["constraints"][0].value == "Use local CSV files."
+    assert result["generation_intent"].runtime_kind == "application"
+    assert (
+        result["generation_intent"].application_objective.source.role
+        == "request_summary"
+    )
+    message = llm.ainvoke.await_args.args[0][1].content
+    assert "user: Use local CSV files." in message
+    assert "user: " + BUDGET not in message
+    assert "Separate request summary" in message and BUDGET in message
+    llm.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_negative_intent_does_not_enable_chat_or_character_scaffolds():
+    from langgraph_system_generator.generator.agents.notebook_composer import (
+        NotebookComposer,
+    )
+    from langgraph_system_generator.generator.state import NotebookPlan
+
+    prompt = "Create a budget notebook with no chatbot or gender selection."
+    intent = normalize_generation_intent(
+        prompt,
+        payload={
+            "explicit_constraints": {
+                "status": "explicit",
+                "items": [fact("no chatbot or gender selection")],
+            }
+        },
+    )
+    workflow = {
+        "architecture_type": "router",
+        "nodes": [],
+        "edges": [],
+        "state_schema": {"amount": "Monthly amount"},
+    }
+    plan = NotebookPlan(
+        title="Budget",
+        sections=["Setup"],
+        cell_count_estimate=1,
+        patterns_used=["router"],
+        architecture_type="router",
+    )
+    with patch(
+        "langgraph_system_generator.generator.agents.notebook_composer.ChatOpenAI",
+        return_value=MagicMock(),
+    ):
+        composer = NotebookComposer()
+        baseline = await composer.compose_notebook(
+            plan, workflow, [], {"architecture_type": "router"}
+        )
+        with_intent = await composer.compose_notebook(
+            plan,
+            workflow,
+            [],
+            {"architecture_type": "router"},
+            generation_intent=intent,
+        )
+    assert [cell.model_dump() for cell in with_intent.cells] == [
+        cell.model_dump() for cell in baseline.cells
+    ]
+
+
+@pytest.mark.asyncio
+async def test_static_qa_intent_context_does_not_change_disposition():
+    from langgraph_system_generator.generator.nodes import static_qa_node
+    from langgraph_system_generator.generator.state import QAReport
+
+    intent = normalize_generation_intent(BUDGET)
+    report = QAReport(
+        check_name="Example", passed=False, severity="warning", message="Advisory"
+    )
+    state = {
+        "generated_cells": [
+            CellSpec(cell_type="markdown", content="Example", section="intro")
+        ],
+        "repair_attempts": 0,
+    }
+    with patch(
+        "langgraph_system_generator.generator.nodes.NotebookValidator.validate_notebook",
+        return_value=[report],
+    ):
+        baseline = await static_qa_node(state)
+        result = await static_qa_node({**state, "generation_intent": intent})
+    before, after = baseline["qa_reports"][0], result["qa_reports"][0]
+    assert (before.passed, before.severity, before.message, before.rule_id) == (
+        after.passed,
+        after.severity,
+        after.message,
+        after.rule_id,
+    )
+    assert after.evidence["intent_context"] == {
+        "intent_id": intent.intent_id,
+        "schema_version": "1.0",
+        "runtime_kind": "application",
+    }
+    assert "family budget" not in json.dumps(after.evidence)

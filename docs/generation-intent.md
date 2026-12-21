@@ -21,13 +21,18 @@ list contains at most 12 items. Invalid model intent is discarded independently
 of the existing constraint parse, and unextracted fields remain unavailable.
 The deterministic offline normalizer makes only narrow interpretations and marks
 assumptions; for example it distinguishes an application notebook for a budget
-from an assistant that generates notebooks. It does not infer other missing
-requirements. A dialog's user turns take precedence over a separate legacy
-summary; when no user turn is available, a summary fallback is labeled as such.
+from an assistant that generates notebooks. Quoted, negated and conflicting
+wording is handled conservatively. It does not infer other missing requirements.
+A separate request summary provides a labeled baseline for intent while dialog
+user turns take precedence; the summary is never inserted as a user dialog turn.
+An extracted explicit fact must match its cited user text, or it is downgraded.
+Credential claims require narrowly recognized runtime-specific wording.
 
 Intake is the only graph-stage writer. Architecture selection reads the snapshot
 before the context pack is built. Graph design, tool planning, notebook
-composition and the advisory QA context receive the same snapshot. The CLI's
+composition and the advisory QA context receive the same snapshot. The first
+static QA report also records only the intent ID, version and classification as
+context; this does not change the check's disposition. The CLI's
 standalone stub and the fixed operation-router shortcut use the same normalizer.
 Request-scoped architecture overrides remain authoritative and are recorded
 separately from inferred strategy.

@@ -509,9 +509,18 @@ async def intake_node(state: GeneratorState) -> Dict[str, Any]:
         }
     analyst = RequirementsAnalyst(model_config=_resolve_model_config(state))
     if requirements_messages:
+        dialog_options = {}
+        if prompt.strip() and not any(
+            isinstance(turn, dict)
+            and str(turn.get("role") or turn.get("type") or "user").lower() == "user"
+            and str(turn.get("content") or "").strip() == prompt.strip()
+            for turn in requirements_messages
+        ):
+            dialog_options["prompt_summary"] = prompt
         analysis = await analyst.analyze_dialog(
             requirements_messages,
             existing_constraints=existing_constraints,
+            **dialog_options,
         )
     else:
         analysis = await analyst.analyze(prompt)
@@ -1159,6 +1168,20 @@ async def static_qa_node(state: GeneratorState) -> Dict[str, Any]:
     )
     if any(not r.passed for r in reports):
         logger.info("Validation failed for generated in-memory notebook.")
+
+    # Identify intake context for diagnostics only; do not alter QA dispositions.
+    intent_projection = project_generation_intent(state.get("generation_intent"))
+    if reports and intent_projection:
+        intent_context = {
+            key: intent_projection[key]
+            for key in ("intent_id", "schema_version", "runtime_kind")
+        }
+        reports = [
+            reports[0].model_copy(
+                update={"evidence": {**reports[0].evidence, "intent_context": intent_context}}
+            ),
+            *reports[1:],
+        ]
 
     annotated_reports = _stamp_reports(
         reports,
