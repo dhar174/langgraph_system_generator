@@ -32,6 +32,11 @@ from langgraph_system_generator.generator.operation_router import (
     is_operation_router,
     requests_operation_router,
 )
+from langgraph_system_generator.generator.stage_context import (
+    collect_handoffs,
+    prepare_stage_context,
+    stage_receipts,
+)
 from langgraph_system_generator.generator.state import (
     ArchitectureFeedback,
     build_constraint_type_registry,
@@ -76,6 +81,7 @@ from langgraph_system_generator.qa.specialist_review import (
     skipped_review_feedback,
     snapshot_review_policy,
 )
+from langgraph_system_generator.qa.stage_handoffs import evaluate_stage_handoffs
 from langgraph_system_generator.rag.embeddings import VectorStoreManager
 from langgraph_system_generator.rag.mcp_transport import _sanitize_text_credentials
 from langgraph_system_generator.rag.orchestrator import (
@@ -989,6 +995,7 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
         "selected_patterns": selected_patterns,
     }
 
+    stage_updates: dict[str, Any] = {}
     if requests_operation_router(
         state["user_prompt"],
         architecture_type,
@@ -998,12 +1005,19 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
         design_result = design_operation_router()
     else:
         designer = GraphDesigner(model_config=_resolve_model_config(state))
+        context = await prepare_stage_context(state, "graph_design", mode=_generation_mode(state))
         design_kwargs = {}
         if state.get("generation_intent") is not None:
             design_kwargs["generation_intent"] = state["generation_intent"]
+        if context.snippets or context.incoming:
+            design_kwargs["stage_context"] = context
         design_result = await designer.design_workflow(
             architecture, state["constraints"], **design_kwargs
         )
+        stage_updates = {
+            "stage_contexts": {**state.get("stage_contexts", {}), "graph_design": context},
+            "stage_handoffs": collect_handoffs(state, "graph_design", design_result.feedback.concerns),
+        }
     workflow_design = design_result.to_workflow_design_payload()
     if selected_patterns.get("primary") == "hybrid":
         workflow_design.setdefault("selected_patterns", selected_patterns)
@@ -1029,6 +1043,7 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
         "graph_design_feedback": design_result.feedback,
         "graph_exports": design_result.exports,
         "notebook_plan": notebook_plan,
+        **stage_updates,
     }
 
 
@@ -1047,14 +1062,19 @@ async def tooling_plan_node(state: GeneratorState) -> Dict[str, Any]:
             ToolchainEngineer._planning_result(workflow_design, [], ToolPlanningFeedback())
         return {"tools_plan": [], "tool_planning_feedback": ToolPlanningFeedback()}
     engineer = ToolchainEngineer(model_config=_resolve_model_config(state))
+    context = await prepare_stage_context(state, "tooling_plan", mode=_generation_mode(state))
     planning_kwargs = {}
     if state.get("generation_intent") is not None:
         planning_kwargs["generation_intent"] = state["generation_intent"]
+    if context.snippets or context.incoming:
+        planning_kwargs["stage_context"] = context
     planning = await engineer.plan_tools(workflow_design, state["constraints"], **planning_kwargs)
 
     return {
         "tools_plan": planning.to_tools_plan_payload(),
         "tool_planning_feedback": planning.feedback,
+        "stage_contexts": {**state.get("stage_contexts", {}), "tooling_plan": context},
+        "stage_handoffs": collect_handoffs(state, "tooling_plan", planning.feedback.concerns),
     }
 
 
@@ -1076,10 +1096,12 @@ async def notebook_assembly_node(state: GeneratorState) -> Dict[str, Any]:
             if hasattr(graph_exports, "model_dump")
             else graph_exports
         )
+    stage_updates: dict[str, Any] = {}
     if is_operation_router(workflow_design):
         composition = compose_operation_router(notebook_plan, workflow_design)
     else:
         composer = NotebookComposer(model_config=_resolve_model_config(state))
+        context = await prepare_stage_context(state, "notebook_assembly", mode=_generation_mode(state))
         architecture = {
             "architecture_type": resolve_architecture_type(
                 state.get("architecture_type"),
@@ -1090,6 +1112,8 @@ async def notebook_assembly_node(state: GeneratorState) -> Dict[str, Any]:
         composition_kwargs = {}
         if state.get("generation_intent") is not None:
             composition_kwargs["generation_intent"] = state["generation_intent"]
+        if context.snippets or context.incoming:
+            composition_kwargs["stage_context"] = context
         composition = await composer.compose_notebook(
             notebook_plan,
             workflow_design,
@@ -1098,11 +1122,16 @@ async def notebook_assembly_node(state: GeneratorState) -> Dict[str, Any]:
             tool_planning_feedback=state.get("tool_planning_feedback"),
             **composition_kwargs,
         )
+        stage_updates = {
+            "stage_contexts": {**state.get("stage_contexts", {}), "notebook_assembly": context},
+            "stage_handoffs": collect_handoffs(state, "notebook_assembly", composition.feedback.concerns),
+        }
 
     return {
         "generated_cells": composition.cells,
         "notebook_composition_feedback": composition.feedback,
         "notebook_dependency_plan": composition.dependency_plan,
+        **stage_updates,
     }
 
 
@@ -1181,6 +1210,10 @@ async def static_qa_node(state: GeneratorState) -> Dict[str, Any]:
         reports = [item for item in reports if item.rule_id != "required_tool_data_contract"]
         if report is not None:
             reports.append(report)
+    fingerprint = notebook_candidate_id(notebook) if cells else None
+    reports, handoff_checks = evaluate_stage_handoffs(
+        state.get("stage_handoffs", []), reports, cells, workflow_design, fingerprint
+    )
     if any(not r.passed for r in reports):
         logger.info("Validation failed for generated in-memory notebook.")
 
@@ -1202,7 +1235,7 @@ async def static_qa_node(state: GeneratorState) -> Dict[str, Any]:
         reports,
         stage="static",
         attempt=int(state.get("repair_attempts", 0)),
-        candidate_sha256=notebook_candidate_id(notebook) if cells else None,
+        candidate_sha256=fingerprint,
     )
     qa_history = bounded_qa_history(_qa_history_from_state(state), annotated_reports)
     qa_repair_feedback = _qa_repair_feedback_from_reports(
@@ -1215,6 +1248,7 @@ async def static_qa_node(state: GeneratorState) -> Dict[str, Any]:
         "qa_reports": annotated_reports,
         "qa_history": qa_history,
         "qa_repair_feedback": qa_repair_feedback,
+        **({"stage_handoff_checks": handoff_checks} if handoff_checks else {}),
     }
 
 
@@ -1524,6 +1558,11 @@ async def package_outputs_node(state: GeneratorState) -> Dict[str, Any]:
         "generation_context_pack": project_context_pack(
             generation_context_pack or _build_generation_context_pack(state)
         ),
+        **({
+            "stage_documentation": stage_receipts(state["stage_contexts"]),
+            "stage_handoffs": [item.model_dump(mode="json") for item in state.get("stage_handoffs", [])],
+            "stage_handoff_checks": state.get("stage_handoff_checks", []),
+        } if state.get("stage_contexts") else {}),
         "notebook_composition_feedback": (
             notebook_composition_feedback.model_dump()
             if hasattr(notebook_composition_feedback, "model_dump")

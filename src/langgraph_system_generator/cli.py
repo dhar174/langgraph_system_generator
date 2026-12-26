@@ -1753,6 +1753,8 @@ async def generate_artifacts(
     tracker.start("serialize", "Serializing generation results...", percentage=62)
     serialized = _serialize(result)
     serialized.pop("semantic_review_policy", None)
+    # Stage contexts contain prompt excerpts. Public results use the graph's projection.
+    serialized.pop("stage_contexts", None)
     if serialized.get("semantic_review_feedback") is None:
         serialized.pop("semantic_review_feedback", None)
     if mode == "stub" and review_policy.mode == "advisory":
@@ -1842,6 +1844,12 @@ async def generate_artifacts(
         candidate_sha256=outcome_arguments["candidate_sha256"],
         required_contract=(serialized.get("workflow_design") or {}).get("tool_data_contract"),
     )
+    graph_manifest = serialized.get("artifacts_manifest") or {}
+    stage_evidence = {
+        key: graph_manifest[key]
+        for key in ("stage_documentation", "stage_handoffs", "stage_handoff_checks")
+        if key in graph_manifest
+    }
 
     manifest: Dict[str, Any] = {
         "prompt": prompt,
@@ -1859,6 +1867,7 @@ async def generate_artifacts(
         "tool_planning_feedback": tool_planning_feedback,
         "tool_contract_summary": tool_contract_summary,
         "generation_context_pack": generation_context_pack,
+        **stage_evidence,
         "notebook_composition_feedback": notebook_composition_feedback,
         "notebook_dependency_plan": notebook_dependency_plan,
         "qa_repair_feedback": qa_repair_feedback,

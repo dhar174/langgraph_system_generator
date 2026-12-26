@@ -215,7 +215,8 @@ def test_execution_scaffold_uses_graph_contract_without_undefined_app_reference(
 
     assert "compiled_graph" in execution_source
     assert "compiled_graph.stream" in execution_source
-    assert "compiled_graph.get_state" in execution_source
+    assert "compiled_graph.get_state" not in execution_source
+    assert 'stream_mode="values"' in execution_source
     assert '"recursion_limit": 25' in execution_source
     assert "app.stream" not in execution_source
     assert "app.get_state" not in execution_source

@@ -18,6 +18,7 @@ from langgraph_system_generator.generator.graph_design_registry import (
     build_graph_exports,
     get_graph_design_registry,
     normalize_graph_design,
+    normalize_router_examples,
 )
 from langgraph_system_generator.generator.state import (
     NotebookPlan,
@@ -36,6 +37,20 @@ def _endpoint(kind, field, tool_id=None):
     if tool_id is not None:
         value["tool_id"] = tool_id
     return value
+
+
+@pytest.mark.parametrize("invalid_field", ["route", "remaining", "unknown"])
+def test_router_examples_cannot_set_routing_or_undeclared_state(invalid_field):
+    examples = {
+        "supported": {"prompt": "Show my budget", "inputs": {"income": 3000}},
+        "unsupported": {"prompt": "Weather forecast", "inputs": {}},
+    }
+    schema = {"income": "number", "route": "string"}
+    accepted = normalize_router_examples(examples, schema)
+    assert accepted["supported"].inputs == {"income": 3000}
+    assert accepted["unsupported"].prompt == "Weather forecast"
+    examples["supported"]["inputs"][invalid_field] = 1
+    assert normalize_router_examples(examples, schema) == {}
 
 
 @pytest.fixture
@@ -611,6 +626,13 @@ async def test_composed_budget_graph_consumes_real_tool_results(
     ]
     workflow["terminal_nodes"] = ["terminal"]
     workflow["checkpointing"] = False
+    workflow["execution_examples"] = {
+        "supported": {
+            "prompt": "show my budget",
+            "inputs": {"income": 3000, "expenses": 1000, "savings": 200},
+        },
+        "unsupported": {"prompt": "other", "inputs": {}},
+    }
     next(
         mapping
         for mapping in workflow["tool_data_contract"]["mappings"]
@@ -1125,6 +1147,19 @@ def schema_validator(
         == "other"
     )
     assert calls == []
+
+    [demo_cell] = [
+        cell for cell in all_cells if cell.section == "execution" and cell.cell_type == "code"
+    ]
+    assert not compiled.checkpointer
+    exec(demo_cell.content, namespace)  # noqa: S102 - trusted synthetic fixture only
+    assert namespace["example_results"]["supported"]["remaining"] == 1800
+    assert namespace["example_results"]["supported"]["validated"] is True
+    assert namespace["example_results"]["unsupported"]["final_output"] == "other"
+    assert "remaining" not in namespace["example_results"]["unsupported"]
+    assert namespace["final_state"] == namespace["example_results"]["supported"]
+    assert [call[0] for call in calls] == ["processor", "validator"]
+    calls.clear()
 
     # Demonstrate the consequences of the rejected bypass on fresh and stale state.
     exec(bypassed_graph_cell.content, namespace)  # noqa: S102 - trusted synthetic fixture

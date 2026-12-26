@@ -6,6 +6,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from functools import lru_cache
 import importlib
+import json
 import re
 from typing import Any, Callable, Iterable, Mapping
 
@@ -20,6 +21,7 @@ from langgraph_system_generator.generator.state import (
     GraphNodeSpec,
     GraphToolReachabilitySpec,
     GraphValidationIssue,
+    RouterExecutionExample,
 )
 from langgraph_system_generator.utils.config import settings
 
@@ -612,6 +614,38 @@ class GraphDesignRegistry:
         return list(self._registrations.keys())
 
 
+def normalize_router_examples(
+    raw: Any, state_schema: Mapping[str, str]
+) -> dict[str, RouterExecutionExample]:
+    """Accept a pair of bounded data-only demos with declared state inputs."""
+    if not isinstance(raw, Mapping) or set(raw) != {"supported", "unsupported"}:
+        return {}
+    reserved = {
+        "messages",
+        "route",
+        "route_reasoning",
+        "route_history",
+        "results",
+        "final_output",
+        "last_routed_message_id",
+        "last_routed_message_fingerprint",
+    }
+    allowed = state_schema.keys() - reserved
+    examples = {}
+    for kind in ("supported", "unsupported"):
+        try:
+            example = RouterExecutionExample.model_validate(raw[kind])
+            encoded = json.dumps(example.inputs, ensure_ascii=False, allow_nan=False)
+        except (ValueError, RecursionError):
+            return {}
+        if example.inputs.keys() - allowed or len(encoded) > 4000:
+            return {}
+        examples[kind] = example
+    if examples["supported"].prompt == examples["unsupported"].prompt:
+        return {}
+    return examples
+
+
 def normalize_graph_design(
     payload: Mapping[str, Any] | GraphDesignResult,
     architecture_type: str,
@@ -699,6 +733,11 @@ def normalize_graph_design(
             command_routes=command_routes,
             tool_reachability=tool_reachability,
             tool_data_contract=payload.get("tool_data_contract"),
+            execution_examples=(
+                normalize_router_examples(payload.get("execution_examples"), state_schema)
+                if _normalize_architecture_id(architecture_type) == "router"
+                else {}
+            ),
             domain_terms=domain_terms,
             entry_point=str(payload.get("entry_point", "")).strip(),
             compiled_graph_variable=str(
@@ -1195,6 +1234,11 @@ def build_graph_exports(
     }
     if result.tool_data_contract is not None:
         schema["tool_data_contract"] = result.tool_data_contract
+    if result.execution_examples:
+        schema["execution_examples"] = {
+            kind: example.model_dump()
+            for kind, example in result.execution_examples.items()
+        }
 
     return GraphExportBundle(mermaid="\n".join(mermaid_lines), schema=schema)
 
