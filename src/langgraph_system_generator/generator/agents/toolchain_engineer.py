@@ -12,8 +12,14 @@ from langchain_openai import ChatOpenAI
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
 from langgraph_system_generator.generator.intent import GenerationIntent
+from langgraph_system_generator.generator.stage_context import (
+    CONCERN_INSTRUCTIONS,
+    advisory_prompt,
+    parse_concerns,
+)
 from langgraph_system_generator.generator.state import (
     Constraint,
+    StageContext,
     ToolPlanningFeedback,
     ToolPlanningResult,
     ToolSpec,
@@ -628,6 +634,7 @@ class ToolchainEngineer:
     async def plan_tools(
         self, workflow_design: Dict[str, Any], constraints: List[Constraint], *,
         generation_intent: GenerationIntent | None = None,
+        stage_context: StageContext | None = None,
     ) -> ToolPlanningResult:
         """Select tools needed for the workflow.
 
@@ -682,7 +689,8 @@ Return a JSON array:
     "configuration": {{}}
   }},
   ...
-]"""
+]\nYou may return an object with the same array under "tools" and advisories under "concerns".
+{CONCERN_INSTRUCTIONS}"""
         )
 
         user_message = HumanMessage(
@@ -698,7 +706,7 @@ Intake intent (advisory):
 Explicit required-tool contract (preserve these exact canonical tool IDs and configurations):
 {json.dumps(workflow_design.get("tool_data_contract"), sort_keys=True)}
 
-Identify needed tools."""
+Identify needed tools.""" + advisory_prompt(stage_context)
         )
 
         response_received = False
@@ -716,6 +724,9 @@ Identify needed tools."""
                 workflow_design, self._finalize_tools(heuristic_tools, constraints, feedback), feedback
             )
 
+        if isinstance(payload, dict) and isinstance(payload.get("tools"), list):
+            feedback.concerns = parse_concerns(payload.get("concerns"))
+            payload = payload["tools"]
         normalized_tools = self._normalize_llm_tools(payload, feedback)
         finalized_normalized_tools = self._finalize_tools(
             normalized_tools,

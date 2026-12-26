@@ -293,11 +293,10 @@ def run_graph_cells(architecture_type: str | None = None) -> List[CellSpec]:
             initial_state_block,
             "",
             dedent("""
-                print("Streaming updates (per step):")
-                for update in compiled_graph.stream(initial_state, config, stream_mode="updates"):
-                    print(update)
-
-                final_state = compiled_graph.get_state(config).values
+                print("Streaming workflow state:")
+                final_state = {}
+                for final_state in compiled_graph.stream(initial_state, config, stream_mode="values"):
+                    print(final_state)
                 messages = final_state.get("messages", [])
                 if messages:
                     print("Final message:", messages[-1])

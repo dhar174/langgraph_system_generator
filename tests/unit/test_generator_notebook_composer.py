@@ -408,7 +408,7 @@ async def test_chatbot_notebook_emits_interactive_chat_contract(
     ast.parse(execution_code)
 
 
-def test_one_shot_execution_reads_state_without_rerunning_initial_state(
+def test_one_shot_execution_retains_streamed_state_without_a_checkpointer(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(composer_module, "ChatOpenAI", DummyLLM)
@@ -424,7 +424,8 @@ def test_one_shot_execution_reads_state_without_rerunning_initial_state(
     execution_code = next(cell.content for cell in cells if cell.cell_type == "code")
 
     assert 'stream_mode="values"' in execution_code
-    assert "graph.get_state(config).values" in execution_code
+    assert "graph.get_state" not in execution_code
+    assert "for final_state in graph.stream(" in execution_code
     assert "graph.invoke(initial_state" not in execution_code
     ast.parse(execution_code)
 
