@@ -1,5 +1,6 @@
 """Tests for generator graph nodes and requirement analysis."""
 
+from importlib.metadata import version
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -26,9 +27,14 @@ from langgraph_system_generator.generator.state import (
     NotebookPlan,
     RequirementsAnalysis,
     RequirementsFeedback,
+    StageContext,
     ToolPlanningFeedback,
     ToolPlanningResult,
     ToolSpec,
+)
+
+NOTEBOOK_CONTEXT_WITHOUT_DOCS = StageContext(
+    topic="notebook_execution", langgraph_version=version("langgraph")
 )
 
 
@@ -165,6 +171,12 @@ async def test_tooling_plan_node_returns_tools_plan():
     assert result == {
         "tools_plan": [tool.model_dump() for tool in expected_tools],
         "tool_planning_feedback": expected_feedback,
+        "stage_contexts": {
+            "tooling_plan": StageContext(
+                topic="tool_execution", langgraph_version=version("langgraph")
+            )
+        },
+        "stage_handoffs": [],
     }
     mock_plan.assert_awaited_once_with(workflow_design, constraints)
 
@@ -243,6 +255,8 @@ async def test_notebook_assembly_node_passes_architecture_and_plans():
         "generated_cells": expected_cells,
         "notebook_composition_feedback": expected_feedback,
         "notebook_dependency_plan": expected_dependency_plan,
+        "stage_contexts": {"notebook_assembly": NOTEBOOK_CONTEXT_WITHOUT_DOCS},
+        "stage_handoffs": [],
     }
     assert captured_args["plan"] is notebook_plan
     assert captured_args["design"] == workflow_design
@@ -306,6 +320,8 @@ async def test_notebook_assembly_node_fallback_when_primary_missing():
         "generated_cells": expected_cells,
         "notebook_composition_feedback": expected_feedback,
         "notebook_dependency_plan": expected_dependency_plan,
+        "stage_contexts": {"notebook_assembly": NOTEBOOK_CONTEXT_WITHOUT_DOCS},
+        "stage_handoffs": [],
     }
     assert captured_args["architecture"] == {
         "architecture_type": "router",  # Should default to "router"
@@ -366,6 +382,8 @@ async def test_notebook_assembly_node_fallback_when_selected_patterns_missing():
         "generated_cells": expected_cells,
         "notebook_composition_feedback": expected_feedback,
         "notebook_dependency_plan": expected_dependency_plan,
+        "stage_contexts": {"notebook_assembly": NOTEBOOK_CONTEXT_WITHOUT_DOCS},
+        "stage_handoffs": [],
     }
     assert captured_args["architecture"] == {
         "architecture_type": "router",  # Should default to "router"
