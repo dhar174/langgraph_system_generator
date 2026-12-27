@@ -29,6 +29,7 @@ from langgraph_system_generator.generator.notebook_composer_registry import (
 )
 from langgraph_system_generator.generator.graph_design_registry import (
     normalize_graph_schema_payload,
+    normalize_router_examples,
 )
 from langgraph_system_generator.generator.tool_contract import (
     parse_tool_data_contract,
@@ -41,6 +42,7 @@ from langgraph_system_generator.generator.tool_dependency_utils import (
     normalize_provider_env_var,
     package_import_probe,
 )
+from langgraph_system_generator.generator.stage_context import advisory_prompt
 from langgraph_system_generator.generator.state import (
     CellSpec,
     NotebookCompositionFeedback,
@@ -48,6 +50,8 @@ from langgraph_system_generator.generator.state import (
     NotebookDependencyPlan,
     NotebookFallbackEvent,
     NotebookPlan,
+    StageConcern,
+    StageContext,
     ToolPlanningFeedback,
 )
 from langgraph_system_generator.generator.utils import get_message_text
@@ -604,6 +608,7 @@ class NotebookComposer:
         tool_planning_feedback: ToolPlanningFeedback | None = None,
         *,
         generation_intent: GenerationIntent | None = None,
+        stage_context: StageContext | None = None,
     ) -> NotebookCompositionResult:
         """Generate complete notebook cells plus composition metadata.
 
@@ -620,6 +625,8 @@ class NotebookComposer:
         workflow_design = dict(workflow_design)
         if generation_intent is not None:
             workflow_design["_generation_intent"] = generation_intent.model_dump_json()
+        if stage_context is not None:
+            workflow_design["_stage_advisory"] = advisory_prompt(stage_context)
         # Ensure architecture_type is in workflow_design for pattern selection
         if (
             "architecture_type" not in workflow_design
@@ -645,6 +652,14 @@ class NotebookComposer:
             resolved_api_base=None,
             resolved_max_iterations=self._resolve_max_iterations(workflow_design),
         )
+        schema = self._canonical_graph_schema(workflow_design)
+        if schema.get("checkpointing") is False:
+            feedback.concerns.append(StageConcern(
+                subject="Notebook execution cell",
+                evidence="The canonical graph explicitly disables checkpointing.",
+                action="Verify the examples get final state from invoke or stream without calling get_state.",
+                check="checkpoint_free_execution",
+            ))
         dependency_plan = self._plan_dependencies(tools, workflow_design)
         context = NotebookComposerContext(
             notebook_plan=notebook_plan,
@@ -770,6 +785,12 @@ class NotebookComposer:
                 feedback.sections_built.append(section_name)
                 cells.extend(section_cells)
 
+        for event in feedback.fallback_events[:4 - len(feedback.concerns)]:
+            feedback.concerns.append(StageConcern(
+                subject=(event.item_name or event.kind)[:100],
+                evidence=event.warning[:400],
+                action="Review the fallback against the planned workflow and tool bindings.",
+            ))
         return NotebookCompositionResult(
             cells=cells,
             dependency_plan=dependency_plan,
@@ -1441,6 +1462,8 @@ class WorkflowState(MessagesState):
             tool_feedback = NotebookCompositionFeedback()
             intent_context = (workflow_design or {}).get("_generation_intent")
             intent_kwargs = {"intent_context": intent_context} if intent_context else {}
+            if stage_advisory := (workflow_design or {}).get("_stage_advisory"):
+                intent_kwargs["stage_advisory"] = stage_advisory
             tool_code = await self._generate_tool_implementation(
                 {**tool, "required_data_contract": required_specs.get(tool.get("tool_id"))},
                 feedback=tool_feedback,
@@ -1503,6 +1526,7 @@ tool_node = ToolNode(TOOLS, handle_tool_errors=True)"""
         *,
         feedback: NotebookCompositionFeedback | None = None,
         intent_context: str | None = None,
+        stage_advisory: str = "",
     ) -> str:
         """Generate tool implementation using LLM.
 
@@ -1555,7 +1579,7 @@ Intake intent (advisory): {intent_context or "not available"}
 Required data contract (if present, use these exact input argument names and output object fields):
 {json.dumps(tool.get("required_data_contract"), sort_keys=True)}
 
-Generate the complete Python function implementation."""
+Generate the complete Python function implementation.""" + stage_advisory
             )
 
             # Use the async LLM path so multiple tool implementations can run concurrently.
@@ -1906,7 +1930,7 @@ State Schema:
 
 Intake intent (advisory): {workflow_design.get("_generation_intent", "not available")}
 
-Generate the complete Python function implementation."""
+Generate the complete Python function implementation.""" + workflow_design.get("_stage_advisory", "")
             )
 
             # Use the async LLM path so custom nodes can run concurrently.
@@ -3025,6 +3049,8 @@ def {identifier}_node(state: WorkflowState) -> dict:
         )
         if workflow_design.get("tool_data_contract") is not None:
             schema.setdefault("tool_data_contract", workflow_design["tool_data_contract"])
+        if workflow_design.get("execution_examples"):
+            schema.setdefault("execution_examples", workflow_design["execution_examples"])
         schema.setdefault("domain_terms", workflow_design.get("domain_terms", []))
         schema.setdefault(
             "compiled_graph_variable",
@@ -3539,7 +3565,7 @@ graph = workflow.compile(checkpointer=memory)"""
         parts.extend(
             str(value)
             for key, value in workflow_design.items()
-            if key != "_generation_intent" and value
+            if key not in {"_generation_intent", "_stage_advisory"} and value
         )
         for node in workflow_design.get("nodes", []) or []:
             if isinstance(node, dict):
@@ -3796,6 +3822,71 @@ elif RUN_DEMO_TURNS:
 else:
     print("Chat helpers ready. Call chat_once(...) or run_chat_loop() when ready.")'''
 
+    def _router_examples_code(self, workflow_design: dict[str, Any]) -> str | None:
+        """Render runnable router examples from the declared workflow inputs."""
+        schema = self._canonical_graph_schema(workflow_design)
+        examples = normalize_router_examples(
+            schema.get("execution_examples", workflow_design.get("execution_examples")),
+            schema.get("state_schema", workflow_design.get("state_schema", {})),
+        )
+        if not examples:
+            return None
+
+        contract, _ = parse_tool_data_contract(workflow_design.get("tool_data_contract"))
+        if contract is not None:
+            required_tools = {tool.tool_id for tool in contract.tools if tool.required}
+            required_inputs = {
+                mapping.source.field
+                for mapping in contract.mappings
+                if mapping.source.kind == "state"
+                and mapping.target.tool_id in required_tools
+            }
+            if required_inputs - examples["supported"].inputs.keys():
+                return None
+            generated_fields = {
+                field
+                for mapping in contract.mappings
+                if mapping.source.kind == "tool"
+                for field in (
+                    mapping.state_field,
+                    mapping.target.field if mapping.target.kind == "state" else None,
+                )
+                if field is not None
+            }
+            if any(
+                generated_fields & example.inputs.keys() for example in examples.values()
+            ):
+                return None
+
+        example_data = {kind: example.model_dump() for kind, example in examples.items()}
+        return f'''from uuid import uuid4
+
+from langchain_core.messages import HumanMessage
+
+examples = {example_data!r}
+
+def run_example(example: dict) -> dict:
+    """Run one independent request and return its terminal state."""
+    example_config = {{
+        "recursion_limit": 25,
+        "configurable": {{"thread_id": str(uuid4())}},
+    }}
+    initial_state: WorkflowState = {{
+        **example["inputs"],
+        "messages": [HumanMessage(content=example["prompt"])],
+    }}
+    return graph.invoke(initial_state, example_config)
+
+example_results = {{}}
+for kind, example in examples.items():
+    result = run_example(example)
+    example_results[kind] = result
+    print(f"{{kind.capitalize()}} example: {{example['prompt']}}")
+    print(result.get("final_output") or result)
+
+# Export Results uses the supported example as the primary result.
+final_state = example_results["supported"]'''
+
     def _create_execution_cells(
         self,
         workflow_design: Dict[str, Any],
@@ -3819,6 +3910,19 @@ else:
             ]
 
         if architecture_type == "router":
+            example_code = self._router_examples_code(workflow_design)
+            if example_code is not None:
+                return [
+                    CellSpec(
+                        cell_type="markdown",
+                        content=(
+                            "## Execution\n\nRun the supported and out-of-scope requests "
+                            "as independent examples. Review their final states below."
+                        ),
+                        section="execution",
+                    ),
+                    CellSpec(cell_type="code", content=example_code, section="execution"),
+                ]
             initial_state_block = """initial_state: WorkflowState = {
     "messages": [HumanMessage(content="Route this request to the best specialist and produce a concise answer.")],
     "route": "",
@@ -3895,16 +3999,15 @@ else:
 
         exec_content = f"""from langchain_core.messages import HumanMessage
 
-# Execute the workflow with a durable thread and bounded graph recursion.
+# Use the last full state from this execution.
 config = {{"configurable": {{"thread_id": "lnf-demo-thread"}}, "recursion_limit": 25}}
 {initial_state_block}
 
 print("Streaming workflow state:")
-for step in graph.stream(initial_state, config, stream_mode="values"):
-    print(step)
-
-final_state = graph.get_state(config).values
-print(final_state)"""
+final_state = {{}}
+for final_state in graph.stream(initial_state, config, stream_mode="values"):
+    print(final_state)
+print("Final state:", final_state)"""
 
         return [
             CellSpec(

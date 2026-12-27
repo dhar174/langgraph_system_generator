@@ -26,10 +26,16 @@ from langgraph_system_generator.generator.graph_design_registry import (
 from langgraph_system_generator.generator.graph_sentinels import (
     normalize_sentinel_edges,
 )
+from langgraph_system_generator.generator.stage_context import (
+    CONCERN_INSTRUCTIONS,
+    advisory_prompt,
+    parse_concerns,
+)
 from langgraph_system_generator.generator.state import (
     Constraint,
     GraphDesignFeedback,
     GraphDesignResult,
+    StageContext,
 )
 from langgraph_system_generator.generator.utils import (
     extract_json_from_llm_response,
@@ -89,6 +95,7 @@ class GraphDesigner:
     async def design_workflow(
         self, architecture: Dict[str, Any], constraints: List[Constraint], *,
         generation_intent: GenerationIntent | None = None,
+        stage_context: StageContext | None = None,
     ) -> GraphDesignResult:
         """Create a complete, validated graph specification."""
 
@@ -149,6 +156,15 @@ class GraphDesigner:
                 "that is reached only after its producer and precedes the terminal. "
                 "Explicitly map every required input and output, do not guess aliases, and use the "
                 "same tool ids, nodes and paths in tool_reachability.\n\n"
+                "For a router with a supported workflow and an out-of-scope route, include "
+                'execution_examples with exactly "supported" and "unsupported". Each example has '
+                'a "prompt" (a concrete user message) and an "inputs" object of initial state '
+                "fields. Preserve exact sample values given by the user. Supply every state "
+                "input needed by the supported route, including required tools' external inputs. "
+                "Give the unsupported example a clearly unrelated prompt and only the input "
+                "state needed by its route. Use declared state fields and literal JSON values. "
+                "Do not populate messages, routing state, intermediate values, or expected outputs. "
+                "Omit execution_examples when there is no such pair of routes.\n\n"
                 "Return a JSON object with this structure:\n"
                 "{\n"
                 '  "state_schema": {"field_name": "description"},\n'
@@ -179,11 +195,14 @@ class GraphDesigner:
                 '      "rationale": "How the graph can execute this tool, or why it is intentionally omitted"\n'
                 "    }\n"
                 "  ],\n"
+                '  "execution_examples": {"supported": {"prompt": "supported request", "inputs": {}}, '
+                '"unsupported": {"prompt": "unrelated request", "inputs": {}}},\n'
                 '  "domain_terms": ["domain_term"],\n'
                 '  "entry_point": "start_node",\n'
                 '  "compiled_graph_variable": "graph",\n'
                 '  "checkpointing": true\n'
                 "}\n"
+                + CONCERN_INSTRUCTIONS
             )
         )
 
@@ -196,6 +215,7 @@ class GraphDesigner:
                 f"Requirements:\n{constraints_text}\n\n"
                 f"Intake intent (advisory): {generation_intent.model_dump_json() if generation_intent else 'not available'}\n\n"
                 "Design the workflow graph."
+                + advisory_prompt(stage_context)
             )
         )
 
@@ -238,13 +258,16 @@ class GraphDesigner:
                     fallback_reason=fallback_reason,
                     live_issues=live_issues,
                 )
-            return self._finalize_result(
+            result = self._finalize_result(
                 live_result,
                 registration,
                 fallback_used=False,
                 fallback_reason=None,
                 validation_issues=live_issues,
             )
+            if isinstance(payload, dict):
+                result.feedback.concerns = parse_concerns(payload.get("concerns"))
+            return result
         except (ValueError, KeyError, TypeError, ValidationError) as exc:
             raw_contract = payload.get("tool_data_contract") if isinstance(payload, dict) else None
             if _required_or_ambiguous_contract(raw_contract):

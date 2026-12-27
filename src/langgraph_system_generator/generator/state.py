@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 from typing_extensions import NotRequired, TypedDict
 
 from langgraph_system_generator.generator.intent import GenerationIntent
@@ -408,6 +408,28 @@ class GraphExportBundle(BaseModel):
         return self.schema_payload
 
 
+GenerationStage = Literal["graph_design", "tooling_plan", "notebook_assembly"]
+DocumentationTopic = Literal["graph_state", "persistence", "tool_execution", "notebook_execution"]
+HandoffCheck = Literal["checkpoint_free_execution", "required_tool_data_contract", "invocation_config"]
+
+
+class StageConcern(BaseModel):
+    """Advisory evidence and a concrete request from one generation stage."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    subject: str = Field(min_length=1, max_length=100)
+    evidence: str = Field(min_length=1, max_length=400)
+    action: str = Field(min_length=1, max_length=240)
+    lookup_topic: DocumentationTopic | None = None
+    check: HandoffCheck | None = None
+
+
+class StageHandoff(StageConcern):
+    concern_id: str
+    source_stage: GenerationStage
+
+
 class GraphDesignFeedback(BaseModel):
     """Advisory feedback captured during graph design."""
 
@@ -435,6 +457,16 @@ class GraphDesignFeedback(BaseModel):
         default=None,
         description="Composition strategy used to normalize or build the graph.",
     )
+    concerns: list[StageConcern] = Field(default_factory=list, max_length=4)
+
+
+class RouterExecutionExample(BaseModel):
+    """Notebook demo inputs for an ordinary user turn through a router."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    inputs: dict[str, JsonValue] = Field(default_factory=dict, max_length=32)
 
 
 class GraphDesignResult(BaseModel):
@@ -468,6 +500,10 @@ class GraphDesignResult(BaseModel):
     tool_data_contract: Any = Field(
         default=None,
         description="Optional explicit versioned required-tool dataflow contract; validated during tool planning.",
+    )
+    execution_examples: dict[str, RouterExecutionExample] = Field(
+        default_factory=dict,
+        description="Optional supported and unsupported router examples.",
     )
     domain_terms: List[str] = Field(
         default_factory=list,
@@ -517,6 +553,11 @@ class GraphDesignResult(BaseModel):
         }
         if self.tool_data_contract is not None:
             payload["tool_data_contract"] = self.tool_data_contract
+        if self.execution_examples:
+            payload["execution_examples"] = {
+                kind: example.model_dump()
+                for kind, example in self.execution_examples.items()
+            }
         return payload
 
 
@@ -588,6 +629,7 @@ class ToolPlanningFeedback(BaseModel):
         default_factory=list,
         description="High-level planning warnings for manifests and notebook surfaces.",
     )
+    concerns: list[StageConcern] = Field(default_factory=list, max_length=4)
 
 
 class ToolPlanningResult(BaseModel):
@@ -656,6 +698,20 @@ class DocSnippet(BaseModel):
     heading: Optional[str] = Field(
         default=None, description="Section heading if available"
     )
+
+
+class StageContext(BaseModel):
+    """Run-local documentation and incoming handoffs for one stage."""
+
+    topic: DocumentationTopic
+    snippets: list[DocSnippet] = Field(default_factory=list)
+    incoming: list[StageHandoff] = Field(default_factory=list)
+    source_statuses: dict[str, str] = Field(default_factory=dict)
+    retrieval: Literal["live", "cached", "unverified", "unavailable"] = "unavailable"
+    lookup_attempted: bool = False
+    lookup_seconds: float = 0.0
+    retrieved_at: str | None = None
+    langgraph_version: str
 
 
 class GenerationContextPack(BaseModel):
@@ -775,6 +831,7 @@ class NotebookCompositionFeedback(BaseModel):
         default_factory=list,
         description="Structured fallback events captured during notebook composition.",
     )
+    concerns: list[StageConcern] = Field(default_factory=list, max_length=4)
     resolved_model: Optional[str] = Field(
         default=None,
         description="Resolved model identifier embedded in notebook config cells.",
@@ -906,6 +963,9 @@ class GeneratorState(TypedDict):
     docs_context: Annotated[List[DocSnippet], bounded_docs_context_reducer]
     docs_retrieval_feedback: DocsRetrievalFeedback
     generation_context_pack: GenerationContextPack
+    stage_contexts: NotRequired[dict[GenerationStage, StageContext]]
+    stage_handoffs: NotRequired[list[StageHandoff]]
+    stage_handoff_checks: NotRequired[list[dict[str, Any]]]
 
     # Planning
     notebook_plan: Optional[NotebookPlan]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +24,13 @@ from langgraph_system_generator.rag.normalizer import create_normalized_doc_snip
 from langgraph_system_generator.utils.config import settings
 
 logger = logging.getLogger(__name__)
+
+_MINTLIFY_TEXT_HEADER = re.compile(
+    r"\ATitle:[ \t]*(?P<title>[^\r\n]+)[\r\n]+"
+    r"(?:Link|URL):[ \t]*(?P<url>https://[^\s]+)[\r\n]+"
+    r"(?:Content:[ \t]*)?",
+    re.IGNORECASE,
+)
 
 
 class LangChainDocsLocalProvider(DocsSourceProvider):
@@ -240,6 +248,12 @@ class LangChainDocsLocalProvider(DocsSourceProvider):
 
         source = item.get("url") or item.get("source") or fallback_url
         heading = item.get("title") or item.get("heading")
+        header = _MINTLIFY_TEXT_HEADER.match(content)
+        if header and content[header.end():].strip():
+            if source == fallback_url:
+                source = _sanitize_url_for_logging(header["url"])
+            heading = heading or _sanitize_text_credentials(header["title"])
+            content = content[header.end():].strip()
 
         score = item.get("score")
         if score is None:

@@ -113,15 +113,20 @@ def test_typed_state_is_complete_advisory_and_rejects_evaluator_fields():
     config = _config()
     state = runner.build_typed_state(_model_state(), config)
 
-    optional_advisories = {"generation_intent", "semantic_review_feedback"}
+    optional_advisories = {
+        "generation_intent",
+        "semantic_review_feedback",
+        "stage_contexts",
+        "stage_handoffs",
+        "stage_handoff_checks",
+    }
     typed_keys = set(GeneratorState.__annotations__) - optional_advisories
     assert typed_keys.issubset(state)
-    assert "generation_intent" not in state
+    assert optional_advisories.isdisjoint(state)
     assert isinstance(state["constraints"][0], Constraint)
     assert state["generation_config"] is config
     assert state["semantic_review_policy"] == SemanticReviewPolicy(mode="advisory")
     assert state["generation_mode"] == "live"
-    assert "semantic_review_feedback" not in state
     assert "generation_outcome" in state
 
     with pytest.raises(runner.EvaluationError):
