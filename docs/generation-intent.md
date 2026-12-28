@@ -2,9 +2,9 @@
 
 The intake stage produces an optional `generation_intent` snapshot alongside the
 existing `constraints` and `requirements_feedback`. It records the deliverable
-and the intended behavior of the generated application separately. It is advisory:
-it does not prove the application works, change generation outcomes, select an
-architecture, or introduce a new acceptance gate.
+and the intended behavior of the generated application separately. Its
+free-text interpretation remains advisory. A narrow admission check compares
+the runtime category declared by the selector and designer with intake.
 
 The schema is `1.0`. A stable `intent_id` identifies the normalized snapshot.
 It includes an artifact kind, a runtime classification and objective, inputs,
@@ -46,6 +46,18 @@ contract and should be handled accordingly. The transient in-graph sidecar
 sanitizes recognized credential patterns, but it must not be treated as a
 secret store or as a replacement for access controls.
 
-This contract is a foundation for later intent admission and implementation
-strategy work. It does not itself prevent an incorrect generated design or
-execute the notebook. Validate those properties separately.
+## Runtime objective admission
+
+A stage declares whether the proposed runtime is an ordinary application or
+an assistant that authors notebooks. If a known declaration contradicts a
+known intake category, generation ends with HTTP 422 and
+`runtime_objective_conflict` before tooling or notebook composition. The
+diagnostic gives the phase, intent ID and the two categories. A request-scoped
+architecture override still chooses the pattern. The proposed graph must pass
+the same runtime category comparison.
+
+Stage feedback records `aligned` when both declarations agree and
+`not_evaluated` when intake or the stage cannot supply a category. A
+deterministic fallback does not inherit a discarded design's alignment.
+Agreement compares categories only. Task-specific inputs, outputs and behavior
+require separate evidence.

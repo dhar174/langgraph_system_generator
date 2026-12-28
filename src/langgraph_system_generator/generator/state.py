@@ -8,10 +8,11 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 from typing_extensions import NotRequired, TypedDict
 
-from langgraph_system_generator.generator.intent import GenerationIntent
+from langgraph_system_generator.generator.intent import GenerationIntent, RuntimeKind
 from langgraph_system_generator.generator.outcome_models import (
     SupportedGenerationOutcome,
 )
+from langgraph_system_generator.generator.runtime_objective import RuntimeObjectiveAdmission
 from langgraph_system_generator.qa.specialist_models import (
     SemanticReviewFeedback,
     SemanticReviewPolicy,
@@ -220,7 +221,9 @@ class ArchitecturePatternSelection(BaseModel):
 
 
 class ArchitectureFeedback(BaseModel):
-    """Advisory feedback captured during architecture selection."""
+    """Feedback captured during architecture selection."""
+
+    runtime_objective_admission: RuntimeObjectiveAdmission | None = None
 
     confidence: Optional[float] = Field(
         default=None,
@@ -257,6 +260,7 @@ class ArchitectureFeedback(BaseModel):
 class ArchitectureSelectionResult(BaseModel):
     """Structured architecture-selection output."""
 
+    runtime_kind: RuntimeKind = "unknown"
     architecture_type: ArchitectureType = Field(
         description="Final selected architecture type."
     )
@@ -431,8 +435,9 @@ class StageHandoff(StageConcern):
 
 
 class GraphDesignFeedback(BaseModel):
-    """Advisory feedback captured during graph design."""
+    """Feedback captured during graph design."""
 
+    runtime_objective_admission: RuntimeObjectiveAdmission | None = None
     fallback_used: bool = Field(
         default=False,
         description="Whether the designer had to use a deterministic fallback graph.",

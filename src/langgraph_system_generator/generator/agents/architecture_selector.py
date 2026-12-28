@@ -20,6 +20,7 @@ from langgraph_system_generator.generator.architecture_registry import (
     ArchitectureRegistry,
     get_default_architecture_registry,
 )
+from langgraph_system_generator.generator.runtime_objective import declared_runtime_kind
 from langgraph_system_generator.generator.state import (
     ArchitectureAlternative,
     ArchitectureFeedback,
@@ -121,6 +122,9 @@ Consider:
 - Parallel vs sequential execution needs
 - State management complexity
 - Scalability requirements
+- The runtime task, inputs and outputs in the intake intent. Propose what the
+  delivered notebook should do when run. Use notebook_authoring only when the
+  workflow itself generates notebooks. Use unknown when the runtime is unclear.
 
 Return a JSON object with this structure:
 {{
@@ -129,6 +133,7 @@ Return a JSON object with this structure:
     "primary": "same registered id as architecture_type",
     "secondary": ["registered supporting architecture ids"]
   }},
+  "runtime_kind": "application" | "notebook_authoring" | "unknown",
   "justification": "detailed explanation of why this architecture was chosen",
   "feedback": {{
     "confidence": 0.0,
@@ -794,6 +799,7 @@ Recommend the best architecture."""
             architecture_type=architecture_type,
             patterns=patterns,
             justification=justification,
+            runtime_kind=declared_runtime_kind(payload.get("runtime_kind")),
             feedback=feedback,
         )
 

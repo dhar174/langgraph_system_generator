@@ -82,6 +82,9 @@ class IntentFacts(BaseModel):
         return self
 
 
+RuntimeKind = Literal["application", "notebook_authoring", "unknown"]
+
+
 class GenerationIntent(BaseModel):
     """Versioned snapshot; only intake produces it, later stages read it."""
 
@@ -90,7 +93,7 @@ class GenerationIntent(BaseModel):
     intent_id: str = Field(pattern=r"^intent-v1-[0-9a-f]{16}$")
     extraction: Literal["model", "deterministic", "unavailable"]
     artifact_kind: IntentFact = Field(default_factory=IntentFact)
-    runtime_kind: Literal["application", "notebook_authoring", "unknown"] = "unknown"
+    runtime_kind: RuntimeKind = "unknown"
     application_objective: IntentFact = Field(default_factory=IntentFact)
     inputs: IntentFacts = Field(default_factory=IntentFacts)
     outputs: IntentFacts = Field(default_factory=IntentFacts)

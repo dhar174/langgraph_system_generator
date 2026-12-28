@@ -13,6 +13,10 @@ from pydantic import ValidationError
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
 from langgraph_system_generator.generator.intent import GenerationIntent
+from langgraph_system_generator.generator.runtime_objective import (
+    check_runtime_objective,
+    declared_runtime_kind,
+)
 from langgraph_system_generator.generator.graph_design_registry import (
     GraphDesignRegistration,
     GraphDesignRegistry,
@@ -124,6 +128,11 @@ class GraphDesigner:
                 f"Supported exit shapes: {registration.supported_exit_shapes}\n"
                 f"Composition strategy: {registration.composition_strategy}\n"
                 f"Cycles allowed: {registration.cycles_allowed}\n\n"
+                "Use the intake objective, inputs and outputs to design the runtime workflow. "
+                "The architecture rationale may explain the pattern, but it may not change the task. "
+                "Declare runtime_kind based on what this graph will do when invoked. Use "
+                "notebook_authoring only for a graph that itself generates notebooks. If unclear, "
+                "use unknown.\n\n"
                 "For the workflow, specify:\n"
                 "1. state_schema: TypedDict fields needed for the workflow\n"
                 "2. nodes: List of node specs with name, purpose, role, domain_terms, and required_tools\n"
@@ -167,6 +176,7 @@ class GraphDesigner:
                 "Omit execution_examples when there is no such pair of routes.\n\n"
                 "Return a JSON object with this structure:\n"
                 "{\n"
+                '  "runtime_kind": "application|notebook_authoring|unknown",\n'
                 '  "state_schema": {"field_name": "description"},\n'
                 '  "nodes": [{"name": "node_name", "purpose": "description", '
                 '"role": "router|worker|direct_specialist|tool_executor", '
@@ -213,7 +223,7 @@ class GraphDesigner:
                 f"Selected Patterns: primary={selected_patterns.get('primary', architecture_type)}, "
                 f"secondary={secondary_patterns}\n\n"
                 f"Requirements:\n{constraints_text}\n\n"
-                f"Intake intent (advisory): {generation_intent.model_dump_json() if generation_intent else 'not available'}\n\n"
+                f"Intake intent (deliverable and runtime objective): {generation_intent.model_dump_json() if generation_intent else 'not available'}\n\n"
                 "Design the workflow graph."
                 + advisory_prompt(stage_context)
             )
@@ -226,6 +236,11 @@ class GraphDesigner:
         try:
             response = await self.llm.ainvoke([design_prompt, user_message])
             payload = extract_json_from_llm_response(get_message_text(response))
+            admission = check_runtime_objective(
+                generation_intent,
+                declared_runtime_kind(payload.get("runtime_kind") if isinstance(payload, dict) else None),
+                stage="graph_design",
+            )
             live_result = normalize_sentinel_edges(
                 normalize_graph_design(payload, architecture_type, registration)
             )
@@ -265,6 +280,7 @@ class GraphDesigner:
                 fallback_reason=None,
                 validation_issues=live_issues,
             )
+            result.feedback.runtime_objective_admission = admission
             if isinstance(payload, dict):
                 result.feedback.concerns = parse_concerns(payload.get("concerns"))
             return result

@@ -1,0 +1,322 @@
+"""Scripted reproductions of the budget notebook's wrong runtime objective."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from langgraph_system_generator.generator import nodes
+from langgraph_system_generator.generator.agents import (
+    architecture_selector,
+    graph_designer,
+)
+from langgraph_system_generator.generator.intent import normalize_generation_intent
+from langgraph_system_generator.generator.state import Constraint
+from langgraph_system_generator.utils.config import GenerationConfig
+from langgraph_system_generator.utils.error_handling import GenerationError
+
+BUDGET = "Create an easy-to-use family budget and financial planning notebook."
+AUTHOR = "Create an assistant that generates budgeting notebooks."
+
+# Sanitized topology from the failed budget artifact. The runtime_kind is
+# the declaration a scripted model makes under the new response contract.
+BUDGET_META_DESIGN = {
+    "runtime_kind": "notebook_authoring",
+    "entry_point": "request_router",
+    "checkpointing": True,
+    "state_schema": {
+        "request": "Request for a household budget notebook",
+        "route": "Selected branch",
+        "notebook_spec": "Editable income, expenses and saving goals notebook spec",
+        "response": "Completed notebook or out-of-scope response",
+    },
+    "nodes": [
+        {
+            "name": "request_router",
+            "purpose": "Choose a notebook authoring branch",
+            "role": "router",
+        },
+        {
+            "name": "notebook_creator",
+            "purpose": "Design family budget and financial planning notebook sections",
+            "role": "direct_specialist",
+        },
+        {
+            "name": "out_of_scope_response",
+            "purpose": "Explain unrelated requests",
+            "role": "direct_specialist",
+        },
+        {
+            "name": "workflow_terminal",
+            "purpose": "End after the specialist returns",
+            "role": "worker",
+        },
+    ],
+    "edges": [
+        {"from": "notebook_creator", "to": "workflow_terminal"},
+        {"from": "out_of_scope_response", "to": "workflow_terminal"},
+    ],
+    "conditional_edges": [
+        {
+            "from": "request_router",
+            "condition": "Route notebook authoring requests or explain unsupported requests",
+            "branches": {
+                "NOTEBOOK": "notebook_creator",
+                "OTHER": "out_of_scope_response",
+            },
+        }
+    ],
+}
+
+SELECTION = {
+    "architecture_type": "router",
+    "patterns": {"primary": "router", "secondary": []},
+    "justification": "Use a router for family budgeting and financial planning notebook authoring.",
+    "runtime_kind": "notebook_authoring",
+}
+
+
+def _state(prompt, *, override=None):
+    return {
+        "user_prompt": prompt,
+        "constraints": [Constraint(type="goal", value=prompt)],
+        "docs_context": [],
+        "generation_intent": normalize_generation_intent(
+            prompt, requested_architecture=override
+        ),
+        "generation_config": GenerationConfig(agent_type=override),
+        "generation_mode": "stub",
+    }
+
+
+def _script(monkeypatch, module, payload):
+    llm = SimpleNamespace(
+        ainvoke=AsyncMock(return_value=AIMessage(content=json.dumps(payload)))
+    )
+    monkeypatch.setattr(module, "build_chat_llm", lambda **_: llm)
+    return llm
+
+
+@pytest.fixture(autouse=True)
+def _cached_docs_only(monkeypatch):
+    monkeypatch.setattr(
+        architecture_selector.ArchitectureSelector,
+        "_select_prompt_docs",
+        AsyncMock(return_value=[]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_budget_meta_selection_is_rejected_after_one_proposal(monkeypatch):
+    llm = _script(monkeypatch, architecture_selector, SELECTION)
+    state = _state(BUDGET)
+    with pytest.raises(GenerationError) as raised:
+        await nodes.architecture_selection_node(state)
+    assert raised.value.code == "runtime_objective_conflict"
+    assert raised.value.phase == "architecture_selection"
+    assert raised.value.status_code == 422
+    assert raised.value.details == {
+        "intent_id": state["generation_intent"].intent_id,
+        "expected_runtime_kind": "application",
+        "declared_runtime_kind": "notebook_authoring",
+    }
+    llm.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_structured_selector_preserves_runtime_declaration(monkeypatch):
+    from langgraph_system_generator.generator.state import ArchitectureSelectionResult
+
+    raw_llm = _script(monkeypatch, architecture_selector, SELECTION)
+    parsed = ArchitectureSelectionResult.model_validate(SELECTION)
+    strict_llm = SimpleNamespace(
+        ainvoke=AsyncMock(
+            return_value={
+                "raw": AIMessage(content=json.dumps(SELECTION)),
+                "parsed": parsed,
+                "parsing_error": None,
+            }
+        )
+    )
+    raw_llm.with_structured_output = lambda *_args, **_kwargs: strict_llm
+    with pytest.raises(
+        GenerationError, match="changes the requested runtime objective"
+    ):
+        await nodes.architecture_selection_node(_state(BUDGET))
+    strict_llm.ainvoke.assert_awaited_once()
+    raw_llm.ainvoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_budget_meta_design_is_rejected_even_with_requested_router(monkeypatch):
+    llm = _script(monkeypatch, graph_designer, BUDGET_META_DESIGN)
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    assert state["architecture_type"] == "router"
+    admission = state["architecture_feedback"].runtime_objective_admission
+    assert admission.status == "not_evaluated"
+    assert admission.reason == "stage_runtime_unknown"
+    with pytest.raises(GenerationError) as raised:
+        await nodes.graph_design_node(state)
+    assert raised.value.code == "runtime_objective_conflict"
+    assert raised.value.phase == "graph_design"
+    llm.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "declaration", "expected"),
+    [
+        (AUTHOR, "notebook_authoring", "aligned"),
+        (BUDGET, "application", "aligned"),
+        ("Help me figure out what to build.", "notebook_authoring", "not_evaluated"),
+        (BUDGET, None, "not_evaluated"),
+    ],
+)
+async def test_alignment_and_abstention(monkeypatch, prompt, declaration, expected):
+    selection = {k: v for k, v in SELECTION.items() if k != "runtime_kind"}
+    design = {k: v for k, v in BUDGET_META_DESIGN.items() if k != "runtime_kind"}
+    if declaration is not None:
+        selection["runtime_kind"] = declaration
+        design["runtime_kind"] = declaration
+    if declaration == "application":
+        # A real budgeting workflow processes money rather than notebook specs.
+        selection["justification"] = "Route household inputs to a budget calculation."
+        design = {
+            "runtime_kind": "application",
+            "entry_point": "route_budget",
+            "state_schema": {
+                "income": "Monthly income",
+                "remaining": "Unallocated income",
+            },
+            "nodes": [
+                {
+                    "name": "route_budget",
+                    "purpose": "Route the budget inputs",
+                    "role": "router",
+                },
+                {
+                    "name": "compute_budget",
+                    "purpose": "Compute remaining income",
+                    "role": "direct_specialist",
+                },
+                {
+                    "name": "reject_request",
+                    "purpose": "Explain unsupported requests",
+                    "role": "direct_specialist",
+                },
+            ],
+            "conditional_edges": [
+                {
+                    "from": "route_budget",
+                    "condition": "Check if the request supplies income",
+                    "branches": {"BUDGET": "compute_budget", "OTHER": "reject_request"},
+                }
+            ],
+        }
+    _script(monkeypatch, architecture_selector, selection)
+    _script(monkeypatch, graph_designer, design)
+    state = _state(prompt)
+    state.update(await nodes.architecture_selection_node(state))
+    design_state = await nodes.graph_design_node(state)
+    for feedback, stage in (
+        (state["architecture_feedback"], "architecture_selection"),
+        (design_state["graph_design_feedback"], "graph_design"),
+    ):
+        decision = feedback.runtime_objective_admission
+        assert decision.status == expected
+        assert decision.stage == stage
+        assert decision.intent_id == state["generation_intent"].intent_id
+
+
+@pytest.fixture
+def _outer_graph(monkeypatch, tmp_path):
+    from langgraph_system_generator.generator import graph as generator_graph
+
+    intake = _state(BUDGET)
+    monkeypatch.setattr(
+        generator_graph,
+        "intake_node",
+        AsyncMock(
+            return_value={
+                "generation_intent": intake["generation_intent"],
+                "constraints": intake["constraints"],
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        generator_graph, "rag_retrieval_node", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(
+        generator_graph, "context_pack_node", AsyncMock(return_value={})
+    )
+    forbidden = AsyncMock(side_effect=AssertionError("Tool planning must not run"))
+    monkeypatch.setattr(generator_graph, "tooling_plan_node", forbidden)
+    monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
+    _script(monkeypatch, architecture_selector, SELECTION)
+    _script(monkeypatch, graph_designer, BUDGET_META_DESIGN)
+    yield forbidden
+    forbidden.assert_not_awaited()
+    assert not list(tmp_path.rglob("*.ipynb"))
+    assert not list(tmp_path.rglob("manifest.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "phase"),
+    [(None, "architecture_selection"), ("router", "graph_design")],
+)
+async def test_package_stops_before_tooling(
+    monkeypatch, _outer_graph, tmp_path, override, phase
+):
+    from langgraph_system_generator.cli import generate_artifacts
+
+    with pytest.raises(GenerationError) as raised:
+        await generate_artifacts(
+            BUDGET,
+            output_dir=tmp_path,
+            mode="live",
+            formats=["ipynb"],
+            agent_type=override,
+        )
+    assert raised.value.code == "runtime_objective_conflict"
+    assert raised.value.phase == phase
+    assert raised.value.details["generation_outcome"]["pipeline"] == "failed"
+
+
+def test_cli_exits_before_artifact_creation(_outer_graph, tmp_path, capsys):
+    from langgraph_system_generator.cli import main
+
+    assert main(["generate", BUDGET, "--mode", "live", "--output", str(tmp_path)]) == 1
+    assert "changes the requested runtime objective" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_api_returns_admission_conflict(_outer_graph, monkeypatch, tmp_path):
+    import httpx
+
+    from langgraph_system_generator.api import server
+
+    monkeypatch.setattr(server, "_BASE_OUTPUT", tmp_path)
+    monkeypatch.setattr(server, "_shutting_down", False)
+    monkeypatch.setattr(server, "_hosted_access_enabled", lambda: True)
+    monkeypatch.setattr(server, "_durable_selected", lambda: False)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/generate",
+            json={
+                "prompt": BUDGET,
+                "mode": "live",
+                "formats": ["ipynb"],
+                "output_dir": str(tmp_path),
+            },
+        )
+    assert response.status_code == 422
+    error = response.json()["detail"]
+    assert error["code"] == "runtime_objective_conflict"
+    assert error["phase"] == "architecture_selection"
+    assert error["details"]["generation_outcome"]["pipeline"] == "failed"
