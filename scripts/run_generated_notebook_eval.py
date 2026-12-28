@@ -36,6 +36,7 @@ DEFAULT_DATASET = REPO_ROOT / "tests/evaluation/generated_notebook_cases.json"
 MUTATIONS = {
     "runtime-failure": "support-router-v1",
     "wrong-route": "support-router-v1",
+    "missing-terminal-output": "support-router-v1",
     "unreachable-tool": "chatbot-tool-v1",
     "nontermination": "support-router-v1",
 }
@@ -61,6 +62,13 @@ def mutation_detected(clean: ExecutionResult, mutant: ExecutionResult) -> bool:
         )
     if mutant.mutation == "wrong-route":
         return not mutant.errors and "billing:executed_nodes" in failed
+    if mutant.mutation == "missing-terminal-output":
+        passed = {item.name for item in mutant.assertions if item.passed}
+        return (
+            not mutant.errors
+            and failed == {"billing:state:final_output", "billing:output_write:final_output"}
+            and {"billing:terminal", "billing:executed_nodes"} <= passed
+        )
     if mutant.mutation == "unreachable-tool":
         return not mutant.errors and "tool-turn:actual_tool_executions" in failed
     if mutant.mutation == "nontermination":

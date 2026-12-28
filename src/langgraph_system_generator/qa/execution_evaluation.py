@@ -78,6 +78,16 @@ def mutate(notebook: Any, mutation: str) -> None:
                 1,
             )
             return
+        if mutation == "missing-terminal-output" and "def billing_node(" in source:
+            start = source.index("def billing_node(")
+            end = source.find("\ndef ", start)
+            end = len(source) if end == -1 else end
+            node = source[start:end]
+            write = ' "final_output": response.text,'
+            if node.count(write) != 1:
+                raise ValueError("Expected one terminal output write in the billing fixture")
+            cell.source = source[:start] + node.replace(write, "", 1) + source[end:]
+            return
         if mutation == "nontermination" and "def router_node(" in source:
             # A genuine generated graph node blocks in graph.stream, bounded by
             # the probe cell's timeout and the outer process-tree deadline.

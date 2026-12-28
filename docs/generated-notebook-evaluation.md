@@ -193,8 +193,10 @@ The child keeps the current user's OS filesystem privileges. This is **not a
 security sandbox for arbitrary or malicious code** and must not be offered as a
 production user-notebook executor. Docker is not required for trusted fixtures.
 
-The four negative controls break graph construction, change a valid route,
-bypass the tool executor, and loop inside a real graph node. Detection requires
+The five negative controls break graph construction, change a valid route,
+bypass the tool executor, loop inside a real graph node, and remove the
+billing node's required output write while preserving successful terminal
+routing. Detection requires
 the clean candidate to pass, the mutation to be applied, cleanup to complete,
 and the corresponding named behavioral failure or classified runtime/timeout
 failure to appear. An unrelated import, generation or isolation error cannot

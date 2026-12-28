@@ -22,7 +22,7 @@ from langgraph_system_generator.qa.execution_models import (
     ExecutionResult,
 )
 
-EVALUATOR_VERSION = "trusted-fixture-qualification-v1"
+EVALUATOR_VERSION = "trusted-fixture-qualification-v2"
 DATASET_SHA256 = "244104e91d7edbeffc9f5a6e205a8f97b5368d8a1b43a21bf8c23286e640877d"
 _ADMISSION = object()
 _SUPERVISION = object()
