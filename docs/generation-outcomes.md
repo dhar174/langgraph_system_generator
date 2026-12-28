@@ -35,6 +35,10 @@ An omitted assertion leaves execution incomplete. A failed assertion after
 graph invocation is an observed behavior failure. Fixtures without this
 contract keep their existing behavior.
 
+The approved dataset enables this assertion for router billing and supervisor
+fan-out, where the existing case already requires a final output. The
+canonical dataset digest covers those assertions.
+
 Only the current trusted runner admits the typed result. It validates the
 canonical case/configuration, clean source snapshot, exact notebook/serialized
 cells/manifest identities, required assertion inventory, invocation and cell
