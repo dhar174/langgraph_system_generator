@@ -275,8 +275,11 @@ class GraphDesigner:
                     constraints,
                     fallback_reason=fallback_reason,
                     live_issues=live_issues,
+                    generation_intent=generation_intent,
                 )
-            admission = self._admit_runtime_output(generation_intent, payload, live_result)
+            admission, runtime_output = self._admit_runtime_output(
+                generation_intent, payload, live_result
+            )
             result = self._finalize_result(
                 live_result,
                 registration,
@@ -285,6 +288,7 @@ class GraphDesigner:
                 validation_issues=live_issues,
             )
             result.feedback.runtime_objective_admission = admission
+            result.feedback.runtime_output_plan = runtime_output
             if isinstance(payload, dict):
                 result.feedback.concerns = parse_concerns(payload.get("concerns"))
             return result
@@ -309,18 +313,19 @@ class GraphDesigner:
                 constraints,
                 fallback_reason=fallback_reason,
                 live_issues=live_issues,
+                generation_intent=generation_intent,
             )
 
     @staticmethod
     def _admit_runtime_output(
         intent: GenerationIntent | None, payload: Any, design: GraphDesignResult,
-    ) -> RuntimeObjectiveAdmission | None:
-        """Check the proposed result after the graph's topology is validated."""
+    ) -> tuple[RuntimeObjectiveAdmission | None, RuntimeOutputPlan | None]:
+        """Validate the plan references without asserting that the code will realize them."""
+        declaration = declared_runtime_kind(
+            payload.get("runtime_kind") if isinstance(payload, dict) else None
+        )
         if intent is None or intent.runtime_kind == "unknown":
-            declaration = declared_runtime_kind(
-                payload.get("runtime_kind") if isinstance(payload, dict) else None
-            )
-            return check_runtime_objective(intent, declaration, stage="graph_design")
+            return check_runtime_objective(intent, declaration, stage="graph_design"), None
 
         try:
             raw_output = payload.get("runtime_output") if isinstance(payload, dict) else None
@@ -340,7 +345,17 @@ class GraphDesigner:
                 details={"intent_id": intent.intent_id, "expected_runtime_kind": intent.runtime_kind},
                 status_code=422,
             )
-        return check_runtime_objective(intent, output.runtime_kind, stage="graph_design")
+        if declaration != "unknown" and declaration != output.runtime_kind:
+            raise GenerationError(
+                "The proposed primary output conflicts with the graph's own runtime declaration.",
+                code="runtime_output_contract_conflict",
+                phase="graph_design",
+                hint="Clarify the workflow's primary result and retry.",
+                details={"intent_id": intent.intent_id, "declared_runtime_kind": declaration,
+                         "output_runtime_kind": output.runtime_kind},
+                status_code=422,
+            )
+        return check_runtime_objective(intent, output.runtime_kind, stage="graph_design"), output
 
     def _registration_for(self, architecture_type: str) -> GraphDesignRegistration:
         """Return the registry entry for the selected architecture."""
@@ -403,6 +418,7 @@ class GraphDesigner:
         *,
         fallback_reason: str,
         live_issues: List[Any],
+        generation_intent: GenerationIntent | None = None,
     ) -> GraphDesignResult:
         """Build, validate, and return the deterministic fallback graph design."""
 
@@ -439,6 +455,8 @@ class GraphDesigner:
                 status_code=500,
             )
 
+        # The generic fallback cannot borrow a rejected proposal's output plan.
+        self._admit_runtime_output(generation_intent, {}, fallback_result)
         warnings = [
             f"Recovered using deterministic {registration.architecture_id} fallback."
         ]

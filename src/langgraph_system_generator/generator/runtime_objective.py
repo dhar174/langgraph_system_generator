@@ -7,7 +7,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from langgraph_system_generator.generator.intent import GenerationIntent, RuntimeKind
-from langgraph_system_generator.utils.error_handling import GenerationError
 
 ObjectiveStage = Literal["architecture_selection", "graph_design"]
 
@@ -18,12 +17,12 @@ class RuntimeObjectiveAdmission(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     stage: ObjectiveStage
-    status: Literal["aligned", "not_evaluated"]
+    status: Literal["not_evaluated"] = "not_evaluated"
     reason: Literal[
-        "matching_declaration",
+        "category_agreement_only",
         "intake_runtime_unknown",
         "stage_runtime_unknown",
-        "assumed_intake_disagreement",
+        "category_disagreement",
     ]
     intent_id: str
     expected_runtime_kind: RuntimeKind
@@ -42,38 +41,20 @@ def declared_runtime_kind(value: object) -> RuntimeKind:
 def check_runtime_objective(
     intent: GenerationIntent | None, declared: RuntimeKind, *, stage: ObjectiveStage
 ) -> RuntimeObjectiveAdmission | None:
-    """Stop on a categorical contradiction without ranking free-form objectives."""
+    """Report category agreement without treating either model claim as proof."""
     if intent is None:
         return None
     expected = intent.runtime_kind
     if expected == "unknown":
-        status = "not_evaluated"
         reason = "intake_runtime_unknown"
     elif declared == "unknown":
-        status = "not_evaluated"
         reason = "stage_runtime_unknown"
-    elif declared != expected and intent.application_objective.status != "explicit":
-        status = "not_evaluated"
-        reason = "assumed_intake_disagreement"
     elif declared != expected:
-        raise GenerationError(
-            "The proposed workflow changes the requested runtime objective.",
-            code="runtime_objective_conflict",
-            phase=stage,
-            hint="State what the notebook should do when it runs and retry the request.",
-            details={
-                "intent_id": intent.intent_id,
-                "expected_runtime_kind": expected,
-                "declared_runtime_kind": declared,
-            },
-            status_code=422,
-        )
+        reason = "category_disagreement"
     else:
-        status = "aligned"
-        reason = "matching_declaration"
+        reason = "category_agreement_only"
     return RuntimeObjectiveAdmission(
         stage=stage,
-        status=status,
         reason=reason,
         intent_id=intent.intent_id,
         expected_runtime_kind=expected,

@@ -57,15 +57,15 @@ A missing or invalid proposal produces HTTP 422 and
 `runtime_objective_unverified` before tooling or composition. A model's
 runtime label alone cannot admit the graph.
 
-If a selector declaration or a valid graph output contract contradicts an
-explicit intake objective, the diagnostic is `runtime_objective_conflict`.
-An assumption from intake cannot by itself establish a contradiction.
-Diagnostics include the phase and the intent ID. A request-scoped
-architecture override still chooses the pattern.
+A missing contract on a fallback design is also unverified for a known
+runtime. For a valid proposal, a disagreement between its own runtime
+declaration and output kind produces `runtime_output_contract_conflict`.
+A request-scoped architecture override still chooses the pattern.
 
-Stage feedback records `aligned` when the categories agree and
-`not_evaluated` when either category is unavailable or an assumption
-disagrees with the proposal. A deterministic fallback does not inherit
-a discarded design's alignment. Agreement describes the proposed graph
-contract. It does not prove the generated node writes that field or that
-the result meets the user's requirements.
+Intake and stage classifications are interpretations. Even when the
+objective fact quotes the user, the separate category may be inferred.
+Feedback records category agreement, disagreement or missing evidence as
+`not_evaluated` for semantic correspondence. The validated output
+references are retained in workflow design and graph-design feedback.
+A reference to a reachable producer does not establish that its generated
+code writes the field, or that the resulting value satisfies the user.

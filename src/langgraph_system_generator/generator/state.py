@@ -12,7 +12,10 @@ from langgraph_system_generator.generator.intent import GenerationIntent, Runtim
 from langgraph_system_generator.generator.outcome_models import (
     SupportedGenerationOutcome,
 )
-from langgraph_system_generator.generator.runtime_objective import RuntimeObjectiveAdmission
+from langgraph_system_generator.generator.runtime_objective import (
+    RuntimeObjectiveAdmission,
+    RuntimeOutputPlan,
+)
 from langgraph_system_generator.qa.specialist_models import (
     SemanticReviewFeedback,
     SemanticReviewPolicy,
@@ -438,6 +441,7 @@ class GraphDesignFeedback(BaseModel):
     """Feedback captured during graph design."""
 
     runtime_objective_admission: RuntimeObjectiveAdmission | None = None
+    runtime_output_plan: RuntimeOutputPlan | None = None
     fallback_used: bool = Field(
         default=False,
         description="Whether the designer had to use a deterministic fallback graph.",
@@ -563,6 +567,8 @@ class GraphDesignResult(BaseModel):
                 kind: example.model_dump()
                 for kind, example in self.execution_examples.items()
             }
+        if self.feedback.runtime_output_plan is not None:
+            payload["runtime_output"] = self.feedback.runtime_output_plan.model_dump()
         return payload
 
 

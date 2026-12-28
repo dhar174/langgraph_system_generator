@@ -127,20 +127,14 @@ def _cached_docs_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_budget_meta_selection_is_rejected_after_one_proposal(monkeypatch):
-    llm = _script(monkeypatch, architecture_selector, SELECTION)
+async def test_budget_meta_selection_reports_the_category_disagreement(monkeypatch):
+    _script(monkeypatch, architecture_selector, SELECTION)
     state = _state(BUDGET)
-    with pytest.raises(GenerationError) as raised:
-        await nodes.architecture_selection_node(state)
-    assert raised.value.code == "runtime_objective_conflict"
-    assert raised.value.phase == "architecture_selection"
-    assert raised.value.status_code == 422
-    assert raised.value.details == {
-        "intent_id": state["generation_intent"].intent_id,
-        "expected_runtime_kind": "application",
-        "declared_runtime_kind": "notebook_authoring",
-    }
-    llm.ainvoke.assert_awaited_once()
+    result = await nodes.architecture_selection_node(state)
+    decision = result["architecture_feedback"].runtime_objective_admission
+    assert decision.status == "not_evaluated"
+    assert decision.reason == "category_disagreement"
+    assert decision.intent_id == state["generation_intent"].intent_id
 
 
 @pytest.mark.asyncio
@@ -159,10 +153,9 @@ async def test_structured_selector_preserves_runtime_declaration(monkeypatch):
         )
     )
     raw_llm.with_structured_output = lambda *_args, **_kwargs: strict_llm
-    with pytest.raises(
-        GenerationError, match="changes the requested runtime objective"
-    ):
-        await nodes.architecture_selection_node(_state(BUDGET))
+    result = await nodes.architecture_selection_node(_state(BUDGET))
+    decision = result["architecture_feedback"].runtime_objective_admission
+    assert decision.reason == "category_disagreement"
     strict_llm.ainvoke.assert_awaited_once()
     raw_llm.ainvoke.assert_not_awaited()
 
@@ -171,10 +164,9 @@ async def test_structured_selector_preserves_runtime_declaration(monkeypatch):
 @pytest.mark.parametrize(
     ("declared", "output", "expected"),
     [
-        ("notebook_authoring", True, "runtime_objective_conflict"),
         (None, False, "runtime_objective_unverified"),
         ("application", False, "runtime_objective_unverified"),
-        ("application", True, "runtime_objective_conflict"),
+        ("application", True, "runtime_output_contract_conflict"),
     ],
 )
 async def test_budget_meta_design_is_rejected_even_with_requested_router(
@@ -203,10 +195,14 @@ async def test_budget_meta_design_is_rejected_even_with_requested_router(
 @pytest.mark.parametrize(
     ("prompt", "declaration", "expected"),
     [
-        (AUTHOR, "notebook_authoring", "aligned"),
-        (BUDGET, "application", "aligned"),
-        ("Help me figure out what to build.", "notebook_authoring", "not_evaluated"),
-        (BUDGET, None, "aligned"),
+        (AUTHOR, "notebook_authoring", "category_agreement_only"),
+        (BUDGET, "application", "category_agreement_only"),
+        (
+            "Help me figure out what to build.",
+            "notebook_authoring",
+            "intake_runtime_unknown",
+        ),
+        (BUDGET, None, "category_agreement_only"),
     ],
 )
 async def test_alignment_and_abstention(monkeypatch, prompt, declaration, expected):
@@ -265,10 +261,11 @@ async def test_alignment_and_abstention(monkeypatch, prompt, declaration, expect
         (design_state["graph_design_feedback"], "graph_design"),
     ):
         decision = feedback.runtime_objective_admission
+        assert decision.status == "not_evaluated"
         if declaration is None and stage == "architecture_selection":
-            assert decision.status == "not_evaluated"
+            assert decision.reason == "stage_runtime_unknown"
         else:
-            assert decision.status == expected
+            assert decision.reason == expected
         assert decision.stage == stage
         assert decision.intent_id == state["generation_intent"].intent_id
 
@@ -283,10 +280,10 @@ async def test_conventional_authoring_request_with_assumed_intake_is_not_blocked
     assert state["generation_intent"].application_objective.status == "assumed"
     state.update(await nodes.architecture_selection_node(state))
     result = await nodes.graph_design_node(state)
-    assert result["graph_design_feedback"].runtime_objective_admission.status in {
-        "aligned",
-        "not_evaluated",
-    }
+    assert (
+        result["graph_design_feedback"].runtime_objective_admission.status
+        == "not_evaluated"
+    )
     assert not result["graph_design_feedback"].fallback_used
 
 
@@ -315,8 +312,14 @@ async def test_budget_plan_can_use_same_graph_shape_for_a_real_application(monke
     state.update(await nodes.architecture_selection_node(state))
     result = await nodes.graph_design_node(state)
     assert (
-        result["graph_design_feedback"].runtime_objective_admission.status == "aligned"
+        result["graph_design_feedback"].runtime_objective_admission.status
+        == "not_evaluated"
     )
+    assert result["workflow_design"]["runtime_output"] == {
+        "kind": "application_result",
+        "state_field": "response",
+        "producer_node": "notebook_creator",
+    }
 
 
 @pytest.mark.asyncio
@@ -342,10 +345,9 @@ async def test_invalid_graph_does_not_inherit_a_contradictory_model_label(monkey
     _script(monkeypatch, graph_designer, {"runtime_kind": "notebook_authoring"})
     state = _state(BUDGET, override="router")
     state.update(await nodes.architecture_selection_node(state))
-    result = await nodes.graph_design_node(state)
-    feedback = result["graph_design_feedback"]
-    assert feedback.fallback_used
-    assert feedback.runtime_objective_admission.status == "not_evaluated"
+    with pytest.raises(GenerationError) as raised:
+        await nodes.graph_design_node(state)
+    assert raised.value.code == "runtime_objective_unverified"
 
 
 @pytest.mark.asyncio
@@ -374,6 +376,51 @@ async def test_unbound_graph_output_is_not_admitted(monkeypatch, change):
     assert raised.value.code == "runtime_objective_unverified"
 
 
+@pytest.mark.asyncio
+async def test_explicit_quote_does_not_make_a_model_runtime_label_authoritative(
+    monkeypatch,
+):
+    state = _state(ASSUMED_AUTHOR)
+    state["generation_intent"] = normalize_generation_intent(
+        ASSUMED_AUTHOR,
+        payload={
+            "runtime_kind": "application",
+            "application_objective": {
+                "value": ASSUMED_AUTHOR,
+                "status": "explicit",
+                "source": {"role": "user", "turn": 1},
+            },
+        },
+    )
+    assert state["generation_intent"].application_objective.status == "explicit"
+    _script(monkeypatch, architecture_selector, SELECTION)
+    _script(monkeypatch, graph_designer, BUDGET_META_DESIGN)
+    state.update(await nodes.architecture_selection_node(state))
+    result = await nodes.graph_design_node(state)
+    assert (
+        result["graph_design_feedback"].runtime_objective_admission.status
+        == "not_evaluated"
+    )
+
+
+@pytest.mark.asyncio
+async def test_fully_relabeled_legacy_graph_does_not_qualify_runtime_semantics(
+    monkeypatch,
+):
+    plan = {**BUDGET_META_DESIGN["runtime_output"], "kind": "application_result"}
+    _script(
+        monkeypatch,
+        graph_designer,
+        {**BUDGET_META_DESIGN, "runtime_kind": "application", "runtime_output": plan},
+    )
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    result = await nodes.graph_design_node(state)
+    decision = result["graph_design_feedback"].runtime_objective_admission
+    assert decision.status == "not_evaluated"
+    assert decision.reason == "category_agreement_only"
+
+
 @pytest.fixture
 def _outer_graph(monkeypatch, tmp_path):
     from langgraph_system_generator.generator import graph as generator_graph
@@ -399,7 +446,15 @@ def _outer_graph(monkeypatch, tmp_path):
     monkeypatch.setattr(generator_graph, "tooling_plan_node", forbidden)
     monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
     _script(monkeypatch, architecture_selector, SELECTION)
-    _script(monkeypatch, graph_designer, BUDGET_META_DESIGN)
+    _script(
+        monkeypatch,
+        graph_designer,
+        {
+            k: v
+            for k, v in BUDGET_META_DESIGN.items()
+            if k not in {"runtime_kind", "runtime_output"}
+        },
+    )
     yield forbidden
     forbidden.assert_not_awaited()
     assert not list(tmp_path.rglob("*.ipynb"))
@@ -409,7 +464,7 @@ def _outer_graph(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("override", "phase"),
-    [(None, "architecture_selection"), ("router", "graph_design")],
+    [(None, "graph_design"), ("router", "graph_design")],
 )
 async def test_package_stops_before_tooling(
     monkeypatch, _outer_graph, tmp_path, override, phase
@@ -424,7 +479,7 @@ async def test_package_stops_before_tooling(
             formats=["ipynb"],
             agent_type=override,
         )
-    assert raised.value.code == "runtime_objective_conflict"
+    assert raised.value.code == "runtime_objective_unverified"
     assert raised.value.phase == phase
     assert raised.value.details["generation_outcome"]["pipeline"] == "failed"
 
@@ -433,7 +488,7 @@ def test_cli_exits_before_artifact_creation(_outer_graph, tmp_path, capsys):
     from langgraph_system_generator.cli import main
 
     assert main(["generate", BUDGET, "--mode", "live", "--output", str(tmp_path)]) == 1
-    assert "changes the requested runtime objective" in capsys.readouterr().out
+    assert "did not identify a primary runtime output" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio
@@ -460,6 +515,6 @@ async def test_api_returns_admission_conflict(_outer_graph, monkeypatch, tmp_pat
         )
     assert response.status_code == 422
     error = response.json()["detail"]
-    assert error["code"] == "runtime_objective_conflict"
-    assert error["phase"] == "architecture_selection"
+    assert error["code"] == "runtime_objective_unverified"
+    assert error["phase"] == "graph_design"
     assert error["details"]["generation_outcome"]["pipeline"] == "failed"
