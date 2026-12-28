@@ -211,6 +211,17 @@ def outcome(evidence, **kwargs):
     )
 
 
+def test_missing_output_mutation_requires_an_opted_in_billing_case(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from run_generated_notebook_eval import MUTATIONS, applicable_mutations
+
+    assert applicable_mutations(DATASET) == MUTATIONS
+    old_spec = DATASET.model_dump(mode="json")
+    old_spec["cases"][0]["invocations"][0].pop("required_output_writes")
+    previous = ExecutionDataset.model_validate(old_spec)
+    assert set(applicable_mutations(previous)) == set(MUTATIONS) - {"missing-terminal-output"}
+
+
 def test_approved_dataset_and_independent_assertion_inventory():
     assert digest(DATASET.model_dump_json().encode()) == DATASET_SHA256
     assert [len(required_assertions(case)) for case in DATASET.cases] == [35, 26, 51]

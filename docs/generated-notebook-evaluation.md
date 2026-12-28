@@ -200,7 +200,9 @@ routing. Detection requires
 the clean candidate to pass, the mutation to be applied, cleanup to complete,
 and the corresponding named behavioral failure or classified runtime/timeout
 failure to appear. An unrelated import, generation or isolation error cannot
-count as detecting the mutation.
+count as detecting the mutation. A non-qualifying custom dataset omits the
+missing-output control when its billing invocation does not require that
+write. Canonical qualification requires all five controls.
 
 ## Composer extension behavior
 

@@ -28,6 +28,10 @@ def _graph():
             return {"final_output": None}
         if text == "zero":
             return {"final_output": 0}
+        if text == "false":
+            return {"final_output": False}
+        if text == "blank":
+            return {"final_output": "  "}
         return {}
 
     workflow = StateGraph(WorkflowState)
@@ -69,7 +73,14 @@ def _run(case):
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("no write", False), ("clear", False), ("write", True), ("zero", True)],
+    [
+        ("no write", False),
+        ("clear", False),
+        ("blank", False),
+        ("write", True),
+        ("zero", True),
+        ("false", True),
+    ],
 )
 def test_terminal_completion_does_not_prove_a_required_write(text, expected):
     case = _case(

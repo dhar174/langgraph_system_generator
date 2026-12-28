@@ -30,6 +30,11 @@ def plain(value: Any) -> Any:
     return str(value)
 
 
+def _has_output_value(value: Any) -> bool:
+    """Treat null and blank text as absent while preserving numeric zero and false."""
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
 def probe(
     namespace: dict[str, Any], payload: dict[str, Any], *, progress: Any = None
 ) -> dict[str, Any]:
@@ -157,13 +162,15 @@ def probe(
                 for update in step.values()
                 if isinstance(update, dict)
                 for key, value in update.items()
-                if value is not None
+                if _has_output_value(value)
             }
             for key in invocation.required_output_writes:
                 check(
                     prefix + "output_write:" + key,
-                    error is None and not snapshot.next and key in written_fields
-                    and final.get(key) is not None,
+                    error is None
+                    and not snapshot.next
+                    and key in written_fields
+                    and _has_output_value(final.get(key)),
                 )
         messages = final.get("messages", [])
         history = "\n".join(str(message.content) for message in messages)
