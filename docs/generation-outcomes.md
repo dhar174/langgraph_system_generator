@@ -26,6 +26,15 @@ package versions, isolation, mocks, observed/untested paths, assertion counts,
 failed assertion IDs, and a digest/reference to a sanitized receipt. Requirements
 beyond these declared assertions always remain unverified.
 
+A controlled terminal invocation can declare `required_output_writes` for
+specific state fields. It must finish successfully with each field present and
+non-null, and its own streamed node updates must contain a non-null write to
+each field. A value retained from an earlier checkpoint cannot satisfy a new
+write. The named assertion is part of the candidate-bound evidence inventory.
+An omitted assertion leaves execution incomplete. A failed assertion after
+graph invocation is an observed behavior failure. Fixtures without this
+contract keep their existing behavior.
+
 Only the current trusted runner admits the typed result. It validates the
 canonical case/configuration, clean source snapshot, exact notebook/serialized
 cells/manifest identities, required assertion inventory, invocation and cell

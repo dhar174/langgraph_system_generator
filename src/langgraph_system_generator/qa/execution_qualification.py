@@ -59,6 +59,7 @@ def required_assertions(case: ExecutionCase) -> set[str]:
             else {"no_runtime_error", "executed_nodes", "terminal"}
         )
         checks.update("state:" + key for key in invocation.expected_state)
+        checks.update("output_write:" + key for key in invocation.required_output_writes)
         if invocation.retained_text:
             checks.add("retained_thread_context")
         if invocation.absent_text:

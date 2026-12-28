@@ -150,6 +150,21 @@ def probe(
         check(prefix + "bounded_steps", len(steps) <= case.max_steps, len(steps))
         for key, expected in invocation.expected_state.items():
             check(prefix + "state:" + key, final.get(key) == expected, final.get(key))
+        if invocation.required_output_writes:
+            written_fields = {
+                key
+                for step in steps
+                for update in step.values()
+                if isinstance(update, dict)
+                for key, value in update.items()
+                if value is not None
+            }
+            for key in invocation.required_output_writes:
+                check(
+                    prefix + "output_write:" + key,
+                    error is None and not snapshot.next and key in written_fields
+                    and final.get(key) is not None,
+                )
         messages = final.get("messages", [])
         history = "\n".join(str(message.content) for message in messages)
         if invocation.retained_text:

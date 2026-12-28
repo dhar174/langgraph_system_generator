@@ -13,6 +13,7 @@ from langgraph_system_generator.generator.state import CellSpec
 from langgraph_system_generator.notebook.composer import NotebookComposer
 from langgraph_system_generator.qa.evaluated_bundle import build_evaluated_bundle
 from langgraph_system_generator.qa.execution_models import (
+    AssertionResult,
     ExecutionDataset,
     ExecutionResult,
 )
@@ -214,6 +215,41 @@ def outcome(evidence, **kwargs):
 def test_approved_dataset_and_independent_assertion_inventory():
     assert digest(DATASET.model_dump_json().encode()) == DATASET_SHA256
     assert [len(required_assertions(case)) for case in DATASET.cases] == [34, 25, 51]
+
+
+@pytest.mark.parametrize(
+    ("control", "expected"),
+    [
+        ("omitted", "incomplete"),
+        ("failed", "failed"),
+        ("passing", "passed"),
+        ("stale", "incomplete"),
+    ],
+)
+def test_required_terminal_output_is_bound_to_the_evaluated_candidate(
+    evidence, control, expected
+):
+    case = evidence["case"]
+    result = evidence["result"]
+    spec = case.model_dump(mode="json")
+    spec["invocations"][0]["required_output_writes"] = ["final_output"]
+    evidence["case"] = type(case).model_validate(spec)
+    result.environment["case_specification"] = spec
+
+    if control != "omitted":
+        result.assertions.append(
+            AssertionResult(
+                name="billing:output_write:final_output",
+                passed=control != "failed",
+            )
+        )
+    if control == "failed":
+        result.status = "failed"
+        result.observations[0]["phase"] = "graph_invocation_started"
+    if control == "stale":
+        result.candidate_sha256 = "e" * 64
+
+    assert outcome(evidence).generated_execution.result == expected
 
 
 def test_scoped_pass_round_trip_prose_and_api(evidence):
