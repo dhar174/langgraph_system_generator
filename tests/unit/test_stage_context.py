@@ -84,6 +84,12 @@ def budget_router_workflow():
     workflow.update(
         entry_point="choose",
         checkpointing=False,
+        runtime_kind="application",
+        runtime_output={
+            "kind": "application_result",
+            "state_field": "remaining",
+            "producer_node": "calculate",
+        },
         execution_examples={
             "supported": {
                 "prompt": "Show my budget for income 3000, expenses 1000, and savings 200.",

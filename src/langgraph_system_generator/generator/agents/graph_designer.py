@@ -14,12 +14,15 @@ from pydantic import ValidationError
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
 from langgraph_system_generator.generator.intent import GenerationIntent
 from langgraph_system_generator.generator.runtime_objective import (
+    RuntimeObjectiveAdmission,
+    RuntimeOutputPlan,
     check_runtime_objective,
     declared_runtime_kind,
 )
 from langgraph_system_generator.generator.graph_design_registry import (
     GraphDesignRegistration,
     GraphDesignRegistry,
+    _reachable_nodes,
     build_graph_exports,
     domain_terms_for_constraints,
     get_graph_design_registry,
@@ -132,7 +135,10 @@ class GraphDesigner:
                 "The architecture rationale may explain the pattern, but it may not change the task. "
                 "Declare runtime_kind based on what this graph will do when invoked. Use "
                 "notebook_authoring only for a graph that itself generates notebooks. If unclear, "
-                "use unknown.\n\n"
+                "use unknown. For a known intake runtime, identify its primary result as "
+                "runtime_output with kind application_result or notebook_artifact, an exact "
+                "declared state_field and a reachable producer_node. Notebook exports or reports "
+                "that are incidental to an application are not its primary result.\n\n"
                 "For the workflow, specify:\n"
                 "1. state_schema: TypedDict fields needed for the workflow\n"
                 "2. nodes: List of node specs with name, purpose, role, domain_terms, and required_tools\n"
@@ -177,6 +183,8 @@ class GraphDesigner:
                 "Return a JSON object with this structure:\n"
                 "{\n"
                 '  "runtime_kind": "application|notebook_authoring|unknown",\n'
+                '  "runtime_output": {"kind": "application_result|notebook_artifact", '
+                '"state_field": "result_field", "producer_node": "node_name"},\n'
                 '  "state_schema": {"field_name": "description"},\n'
                 '  "nodes": [{"name": "node_name", "purpose": "description", '
                 '"role": "router|worker|direct_specialist|tool_executor", '
@@ -236,11 +244,6 @@ class GraphDesigner:
         try:
             response = await self.llm.ainvoke([design_prompt, user_message])
             payload = extract_json_from_llm_response(get_message_text(response))
-            admission = check_runtime_objective(
-                generation_intent,
-                declared_runtime_kind(payload.get("runtime_kind") if isinstance(payload, dict) else None),
-                stage="graph_design",
-            )
             live_result = normalize_sentinel_edges(
                 normalize_graph_design(payload, architecture_type, registration)
             )
@@ -273,6 +276,7 @@ class GraphDesigner:
                     fallback_reason=fallback_reason,
                     live_issues=live_issues,
                 )
+            admission = self._admit_runtime_output(generation_intent, payload, live_result)
             result = self._finalize_result(
                 live_result,
                 registration,
@@ -306,6 +310,37 @@ class GraphDesigner:
                 fallback_reason=fallback_reason,
                 live_issues=live_issues,
             )
+
+    @staticmethod
+    def _admit_runtime_output(
+        intent: GenerationIntent | None, payload: Any, design: GraphDesignResult,
+    ) -> RuntimeObjectiveAdmission | None:
+        """Check the proposed result after the graph's topology is validated."""
+        if intent is None or intent.runtime_kind == "unknown":
+            declaration = declared_runtime_kind(
+                payload.get("runtime_kind") if isinstance(payload, dict) else None
+            )
+            return check_runtime_objective(intent, declaration, stage="graph_design")
+
+        try:
+            raw_output = payload.get("runtime_output") if isinstance(payload, dict) else None
+            output = RuntimeOutputPlan.model_validate(raw_output)
+        except ValidationError:
+            output = None
+        if (
+            output is None
+            or output.state_field not in design.state_schema
+            or output.producer_node not in _reachable_nodes(design)
+        ):
+            raise GenerationError(
+                "The proposed graph did not identify a primary runtime output and its reachable producer.",
+                code="runtime_objective_unverified",
+                phase="graph_design",
+                hint="Clarify the main result the workflow should produce and retry.",
+                details={"intent_id": intent.intent_id, "expected_runtime_kind": intent.runtime_kind},
+                status_code=422,
+            )
+        return check_runtime_objective(intent, output.runtime_kind, stage="graph_design")
 
     def _registration_for(self, architecture_type: str) -> GraphDesignRegistration:
         """Return the registry entry for the selected architecture."""

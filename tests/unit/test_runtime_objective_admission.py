@@ -19,11 +19,17 @@ from langgraph_system_generator.utils.error_handling import GenerationError
 
 BUDGET = "Create an easy-to-use family budget and financial planning notebook."
 AUTHOR = "Create an assistant that generates budgeting notebooks."
+ASSUMED_AUTHOR = "Create a notebook generation assistant notebook."
 
 # Sanitized topology from the failed budget artifact. The runtime_kind is
 # the declaration a scripted model makes under the new response contract.
 BUDGET_META_DESIGN = {
     "runtime_kind": "notebook_authoring",
+    "runtime_output": {
+        "kind": "notebook_artifact",
+        "state_field": "notebook_spec",
+        "producer_node": "notebook_creator",
+    },
     "entry_point": "request_router",
     "checkpointing": True,
     "state_schema": {
@@ -78,13 +84,25 @@ SELECTION = {
 }
 
 
-def _state(prompt, *, override=None):
+def _state(prompt, *, override=None, grounded=True):
+    payload = (
+        {
+            "runtime_kind": "application",
+            "application_objective": {
+                "value": prompt,
+                "status": "explicit",
+                "source": {"role": "user", "turn": 1},
+            },
+        }
+        if prompt == BUDGET and grounded
+        else None
+    )
     return {
         "user_prompt": prompt,
         "constraints": [Constraint(type="goal", value=prompt)],
         "docs_context": [],
         "generation_intent": normalize_generation_intent(
-            prompt, requested_architecture=override
+            prompt, requested_architecture=override, payload=payload
         ),
         "generation_config": GenerationConfig(agent_type=override),
         "generation_mode": "stub",
@@ -150,8 +168,24 @@ async def test_structured_selector_preserves_runtime_declaration(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_budget_meta_design_is_rejected_even_with_requested_router(monkeypatch):
-    llm = _script(monkeypatch, graph_designer, BUDGET_META_DESIGN)
+@pytest.mark.parametrize(
+    ("declared", "output", "expected"),
+    [
+        ("notebook_authoring", True, "runtime_objective_conflict"),
+        (None, False, "runtime_objective_unverified"),
+        ("application", False, "runtime_objective_unverified"),
+        ("application", True, "runtime_objective_conflict"),
+    ],
+)
+async def test_budget_meta_design_is_rejected_even_with_requested_router(
+    monkeypatch, declared, output, expected
+):
+    design = {k: v for k, v in BUDGET_META_DESIGN.items() if k != "runtime_kind"}
+    if declared is not None:
+        design["runtime_kind"] = declared
+    if not output:
+        design.pop("runtime_output")
+    llm = _script(monkeypatch, graph_designer, design)
     state = _state(BUDGET, override="router")
     state.update(await nodes.architecture_selection_node(state))
     assert state["architecture_type"] == "router"
@@ -160,7 +194,7 @@ async def test_budget_meta_design_is_rejected_even_with_requested_router(monkeyp
     assert admission.reason == "stage_runtime_unknown"
     with pytest.raises(GenerationError) as raised:
         await nodes.graph_design_node(state)
-    assert raised.value.code == "runtime_objective_conflict"
+    assert raised.value.code == expected
     assert raised.value.phase == "graph_design"
     llm.ainvoke.assert_awaited_once()
 
@@ -172,7 +206,7 @@ async def test_budget_meta_design_is_rejected_even_with_requested_router(monkeyp
         (AUTHOR, "notebook_authoring", "aligned"),
         (BUDGET, "application", "aligned"),
         ("Help me figure out what to build.", "notebook_authoring", "not_evaluated"),
-        (BUDGET, None, "not_evaluated"),
+        (BUDGET, None, "aligned"),
     ],
 )
 async def test_alignment_and_abstention(monkeypatch, prompt, declaration, expected):
@@ -181,11 +215,16 @@ async def test_alignment_and_abstention(monkeypatch, prompt, declaration, expect
     if declaration is not None:
         selection["runtime_kind"] = declaration
         design["runtime_kind"] = declaration
-    if declaration == "application":
+    if declaration in ("application", None):
         # A real budgeting workflow processes money rather than notebook specs.
         selection["justification"] = "Route household inputs to a budget calculation."
         design = {
-            "runtime_kind": "application",
+            **({"runtime_kind": declaration} if declaration is not None else {}),
+            "runtime_output": {
+                "kind": "application_result",
+                "state_field": "remaining",
+                "producer_node": "compute_budget",
+            },
             "entry_point": "route_budget",
             "state_schema": {
                 "income": "Monthly income",
@@ -226,9 +265,113 @@ async def test_alignment_and_abstention(monkeypatch, prompt, declaration, expect
         (design_state["graph_design_feedback"], "graph_design"),
     ):
         decision = feedback.runtime_objective_admission
-        assert decision.status == expected
+        if declaration is None and stage == "architecture_selection":
+            assert decision.status == "not_evaluated"
+        else:
+            assert decision.status == expected
         assert decision.stage == stage
         assert decision.intent_id == state["generation_intent"].intent_id
+
+
+@pytest.mark.asyncio
+async def test_conventional_authoring_request_with_assumed_intake_is_not_blocked(
+    monkeypatch,
+):
+    _script(monkeypatch, architecture_selector, SELECTION)
+    _script(monkeypatch, graph_designer, BUDGET_META_DESIGN)
+    state = _state(ASSUMED_AUTHOR)
+    assert state["generation_intent"].application_objective.status == "assumed"
+    state.update(await nodes.architecture_selection_node(state))
+    result = await nodes.graph_design_node(state)
+    assert result["graph_design_feedback"].runtime_objective_admission.status in {
+        "aligned",
+        "not_evaluated",
+    }
+    assert not result["graph_design_feedback"].fallback_used
+
+
+@pytest.mark.asyncio
+async def test_budget_plan_can_use_same_graph_shape_for_a_real_application(monkeypatch):
+    _script(
+        monkeypatch,
+        graph_designer,
+        {
+            **BUDGET_META_DESIGN,
+            "runtime_kind": "application",
+            "runtime_output": {
+                "kind": "application_result",
+                "state_field": "response",
+                "producer_node": "notebook_creator",
+            },
+            "nodes": [
+                {**node, "purpose": "Calculate remaining household funds"}
+                if node["name"] == "notebook_creator"
+                else node
+                for node in BUDGET_META_DESIGN["nodes"]
+            ],
+        },
+    )
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    result = await nodes.graph_design_node(state)
+    assert (
+        result["graph_design_feedback"].runtime_objective_admission.status == "aligned"
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_downloaded_shape_without_output_plan_stops_with_assumed_intake(
+    monkeypatch,
+):
+    legacy = {
+        k: v
+        for k, v in BUDGET_META_DESIGN.items()
+        if k not in {"runtime_kind", "runtime_output"}
+    }
+    _script(monkeypatch, graph_designer, legacy)
+    state = _state(BUDGET, grounded=False, override="router")
+    assert state["generation_intent"].application_objective.status == "assumed"
+    state.update(await nodes.architecture_selection_node(state))
+    with pytest.raises(GenerationError) as raised:
+        await nodes.graph_design_node(state)
+    assert raised.value.code == "runtime_objective_unverified"
+
+
+@pytest.mark.asyncio
+async def test_invalid_graph_does_not_inherit_a_contradictory_model_label(monkeypatch):
+    _script(monkeypatch, graph_designer, {"runtime_kind": "notebook_authoring"})
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    result = await nodes.graph_design_node(state)
+    feedback = result["graph_design_feedback"]
+    assert feedback.fallback_used
+    assert feedback.runtime_objective_admission.status == "not_evaluated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state_field": "undeclared"},
+        {"producer_node": "undeclared"},
+    ],
+)
+async def test_unbound_graph_output_is_not_admitted(monkeypatch, change):
+    declaration = {
+        **BUDGET_META_DESIGN["runtime_output"],
+        **change,
+        "kind": "application_result",
+    }
+    _script(
+        monkeypatch,
+        graph_designer,
+        {**BUDGET_META_DESIGN, "runtime_output": declaration},
+    )
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    with pytest.raises(GenerationError) as raised:
+        await nodes.graph_design_node(state)
+    assert raised.value.code == "runtime_objective_unverified"
 
 
 @pytest.fixture

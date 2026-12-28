@@ -48,16 +48,24 @@ secret store or as a replacement for access controls.
 
 ## Runtime objective admission
 
-A stage declares whether the proposed runtime is an ordinary application or
-an assistant that authors notebooks. If a known declaration contradicts a
-known intake category, generation ends with HTTP 422 and
-`runtime_objective_conflict` before tooling or notebook composition. The
-diagnostic gives the phase, intent ID and the two categories. A request-scoped
-architecture override still chooses the pattern. The proposed graph must pass
-the same runtime category comparison.
 
-Stage feedback records `aligned` when both declarations agree and
-`not_evaluated` when intake or the stage cannot supply a category. A
-deterministic fallback does not inherit a discarded design's alignment.
-Agreement compares categories only. Task-specific inputs, outputs and behavior
-require separate evidence.
+The model proposes a primary runtime output for a known intake category after
+the graph topology is validated. The proposal names a declared state field and
+a producer node reachable from the graph entry. It distinguishes an
+application result from a notebook produced by an authoring workflow.
+A missing or invalid proposal produces HTTP 422 and
+`runtime_objective_unverified` before tooling or composition. A model's
+runtime label alone cannot admit the graph.
+
+If a selector declaration or a valid graph output contract contradicts an
+explicit intake objective, the diagnostic is `runtime_objective_conflict`.
+An assumption from intake cannot by itself establish a contradiction.
+Diagnostics include the phase and the intent ID. A request-scoped
+architecture override still chooses the pattern.
+
+Stage feedback records `aligned` when the categories agree and
+`not_evaluated` when either category is unavailable or an assumption
+disagrees with the proposal. A deterministic fallback does not inherit
+a discarded design's alignment. Agreement describes the proposed graph
+contract. It does not prove the generated node writes that field or that
+the result meets the user's requirements.
