@@ -585,9 +585,16 @@ async def test_architecture_selector_uses_strict_structured_output(monkeypatch):
         [],
     )
 
+    import openai.lib._pydantic as openai_pydantic
+
     assert result.architecture_type == "router"
     assert result.feedback.fallback_used is False
-    assert captured["schema"] is ArchitectureSelectionResult
+    assert captured["schema"] is architecture_selector.ArchitectureSelectionPayload
+    strict_schema = openai_pydantic.to_strict_json_schema(captured["schema"])
+    assert "RuntimeObjectiveAdmission" not in strict_schema.get("$defs", {})
+    assert "runtime_objective_admission" not in (
+        strict_schema["$defs"]["ArchitectureFeedbackPayload"]["required"]
+    )
     assert captured["kwargs"] == {"method": "json_schema", "strict": True, "include_raw": True}
     assert captured["message_count"] == 2
 

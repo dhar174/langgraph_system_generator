@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, model_validator
 
 
 class EvidenceCaptureLimitError(RuntimeError):
@@ -21,11 +21,22 @@ class Invocation(StrictModel):
     thread_id: str
     expected_nodes: list[str] = Field(min_length=1)
     expected_state: dict[str, Any] = Field(default_factory=dict)
+    required_output_writes: list[
+        Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", max_length=100)]
+    ] = Field(default_factory=list, max_length=32, exclude_if=lambda fields: not fields)
     expected_tool_calls: int = Field(default=0, ge=0)
     retained_text: str | None = None
     absent_text: str | None = None
     expected_error: str | None = None
     terminal: bool = True
+
+    @model_validator(mode="after")
+    def validate_output_writes(self) -> Invocation:
+        if self.required_output_writes and (not self.terminal or self.expected_error):
+            raise ValueError("Required output writes apply only to successful terminal invocations")
+        if len(set(self.required_output_writes)) != len(self.required_output_writes):
+            raise ValueError("Required output writes must name distinct fields")
+        return self
 
 
 class ExecutionCase(StrictModel):

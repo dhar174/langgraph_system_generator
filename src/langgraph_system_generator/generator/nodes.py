@@ -20,6 +20,7 @@ from langgraph_system_generator.generator.agents import (
 from langgraph_system_generator.generator.architecture_registry import (
     get_default_architecture_registry,
 )
+from langgraph_system_generator.generator.runtime_objective import check_runtime_objective
 from langgraph_system_generator.generator.intent import (
     normalize_generation_intent, project_context_pack, project_generation_intent,
     with_requested_architecture,
@@ -881,6 +882,7 @@ async def architecture_selection_node(state: GeneratorState) -> Dict[str, Any]:
         Updated state with architecture selection and justification
     """
     requested_architecture = _requested_architecture_type(state)
+    intent = state.get("generation_intent")
     if requested_architecture:
         primary, secondary = ARCHITECTURE_REGISTRY.normalize_patterns(
             requested_architecture
@@ -892,6 +894,9 @@ async def architecture_selection_node(state: GeneratorState) -> Dict[str, Any]:
                 f"Architecture forced by request-scoped agent_type override: {primary}."
             ),
             "architecture_feedback": ArchitectureFeedback(
+                runtime_objective_admission=check_runtime_objective(
+                    intent, "unknown", stage="architecture_selection"
+                ),
                 confidence=1.0,
                 tradeoffs=[
                     "Selection was forced by request-scoped agent_type override; automatic ranking was skipped."
@@ -909,12 +914,19 @@ async def architecture_selection_node(state: GeneratorState) -> Dict[str, Any]:
     )
 
     selection_kwargs = {"mode": mode}
-    if state.get("generation_intent") is not None:
-        selection_kwargs["generation_intent"] = state["generation_intent"]
+    if intent is not None:
+        selection_kwargs["generation_intent"] = intent
     architecture = await selector.select_architecture(
         state["constraints"], state["docs_context"], **selection_kwargs
     )
 
+    admission = check_runtime_objective(
+        intent,
+        architecture.runtime_kind,
+        stage="architecture_selection",
+    )
+    if admission is not None:
+        architecture.feedback.runtime_objective_admission = admission
     selected_patterns = architecture.patterns.model_dump()
     architecture_type = architecture.architecture_type
 
@@ -1018,6 +1030,12 @@ async def graph_design_node(state: GeneratorState) -> Dict[str, Any]:
             "stage_contexts": {**state.get("stage_contexts", {}), "graph_design": context},
             "stage_handoffs": collect_handoffs(state, "graph_design", design_result.feedback.concerns),
         }
+    if design_result.feedback.runtime_objective_admission is None:
+        # Fallback and registry designs do not carry the discarded proposal's
+        # claim. Record that the selected design was not compared.
+        design_result.feedback.runtime_objective_admission = check_runtime_objective(
+            state.get("generation_intent"), "unknown", stage="graph_design"
+        )
     workflow_design = design_result.to_workflow_design_payload()
     if selected_patterns.get("primary") == "hybrid":
         workflow_design.setdefault("selected_patterns", selected_patterns)

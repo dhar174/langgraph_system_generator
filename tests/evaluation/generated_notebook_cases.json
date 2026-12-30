@@ -6,7 +6,7 @@
       "architecture": "router", "generator_mode": "live", "fixture": "support-router-v1", "tool_fixture": "none",
       "dependencies": ["langgraph", "langchain", "langchain-core", "langchain-openai", "nbformat", "nbclient", "ipykernel"],
       "invocations": [
-        {"id": "billing", "text": "billing question", "thread_id": "billing", "expected_nodes": ["router", "billing"], "expected_state": {"route": "billing", "results": {"billing": "RESULT:billing"}, "final_output": "RESULT:billing"}},
+        {"id": "billing", "text": "billing question", "thread_id": "billing", "expected_nodes": ["router", "billing"], "expected_state": {"route": "billing", "results": {"billing": "RESULT:billing"}, "final_output": "RESULT:billing"}, "required_output_writes": ["final_output"]},
         {"id": "technical", "text": "technical question", "thread_id": "technical", "expected_nodes": ["router", "technical"], "expected_state": {"route": "technical", "results": {"technical": "RESULT:technical"}}},
         {"id": "unsupported", "text": "sing an opera", "thread_id": "unsupported", "expected_nodes": ["router", "fallback"], "expected_state": {"route": "fallback", "results": {"fallback": "RESULT:fallback"}}}
       ],
@@ -17,7 +17,7 @@
       "architecture": "subagents", "generator_mode": "live", "fixture": "supervisor-v1", "tool_fixture": "none",
       "dependencies": ["langgraph", "langchain", "langchain-core", "langchain-openai", "nbformat", "nbclient", "ipykernel"],
       "invocations": [
-        {"id": "fanout", "text": "Investigate ticket 42", "thread_id": "fanout", "expected_nodes": ["supervisor", "researcher", "reviewer", "supervisor", "finish"], "expected_state": {"iterations": 1}},
+        {"id": "fanout", "text": "Investigate ticket 42", "thread_id": "fanout", "expected_nodes": ["supervisor", "researcher", "reviewer", "supervisor", "finish"], "expected_state": {"iterations": 1}, "required_output_writes": ["final_output"]},
         {"id": "worker-failure", "text": "Investigate ticket 42", "thread_id": "failure", "expected_nodes": ["supervisor"], "expected_error": "ValueError", "terminal": false}
       ],
       "untested": ["Live model planning", "Worker retry or recovery policies", "Cross-process checkpoint persistence"]

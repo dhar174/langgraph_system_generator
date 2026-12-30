@@ -7,24 +7,26 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from openai import LengthFinishReasonError
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
-from langgraph_system_generator.generator.intent import GenerationIntent
+from langgraph_system_generator.generator.intent import GenerationIntent, RuntimeKind
 from langgraph_system_generator.generator.architecture_registry import (
     ArchitectureRegistry,
     get_default_architecture_registry,
 )
+from langgraph_system_generator.generator.runtime_objective import declared_runtime_kind
 from langgraph_system_generator.generator.state import (
     ArchitectureAlternative,
     ArchitectureFeedback,
     ArchitecturePatternSelection,
     ArchitectureSelectionResult,
+    ArchitectureType,
     Constraint,
     DocSnippet,
     DocsRetrievalFeedback,
@@ -44,6 +46,60 @@ from langgraph_system_generator.utils.generation_options import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ArchitectureFeedbackPayload(BaseModel):
+    """LLM-facing feedback schema excluding server-owned admission metadata."""
+
+    confidence: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional confidence score for the selected architecture.",
+    )
+    alternatives: List[ArchitectureAlternative] = Field(
+        default_factory=list,
+        description="Alternative architectures considered during selection.",
+    )
+    tradeoffs: List[str] = Field(
+        default_factory=list,
+        description="Short tradeoffs associated with the selected architecture.",
+    )
+    fallback_used: bool = Field(
+        default=False,
+        description="Whether the selector fell back to a default architecture.",
+    )
+    fallback_reason: Optional[str] = Field(
+        default=None,
+        description="Reason fallback mode was used, when applicable.",
+    )
+    validation_errors: List[str] = Field(
+        default_factory=list,
+        description="Validation or normalization issues detected in selector output.",
+    )
+    docs_considered: List[str] = Field(
+        default_factory=list,
+        description="Documentation snippets or pattern docs considered during selection.",
+    )
+
+
+class ArchitectureSelectionPayload(BaseModel):
+    """LLM-facing strict structured-output schema for architecture selection."""
+
+    runtime_kind: RuntimeKind = "unknown"
+    architecture_type: ArchitectureType = Field(
+        description="Final selected architecture type."
+    )
+    patterns: ArchitecturePatternSelection = Field(
+        description="Normalized selected pattern payload."
+    )
+    justification: str = Field(
+        description="Human-readable explanation for why this architecture was chosen."
+    )
+    feedback: ArchitectureFeedbackPayload = Field(
+        default_factory=ArchitectureFeedbackPayload,
+        description="Advisory architecture-selection metadata.",
+    )
 
 
 @dataclass
@@ -121,6 +177,9 @@ Consider:
 - Parallel vs sequential execution needs
 - State management complexity
 - Scalability requirements
+- The runtime task, inputs and outputs in the intake intent. Propose what the
+  delivered notebook should do when run. Use notebook_authoring only when the
+  workflow itself generates notebooks. Use unknown when the runtime is unclear.
 
 Return a JSON object with this structure:
 {{
@@ -129,6 +188,7 @@ Return a JSON object with this structure:
     "primary": "same registered id as architecture_type",
     "secondary": ["registered supporting architecture ids"]
   }},
+  "runtime_kind": "application" | "notebook_authoring" | "unknown",
   "justification": "detailed explanation of why this architecture was chosen",
   "feedback": {{
     "confidence": 0.0,
@@ -211,7 +271,7 @@ Recommend the best architecture."""
             return None
         try:
             return structured_output(
-                ArchitectureSelectionResult,
+                ArchitectureSelectionPayload,
                 method="json_schema",
                 strict=True,
                 include_raw=True,
@@ -794,6 +854,7 @@ Recommend the best architecture."""
             architecture_type=architecture_type,
             patterns=patterns,
             justification=justification,
+            runtime_kind=declared_runtime_kind(payload.get("runtime_kind")),
             feedback=feedback,
         )
 

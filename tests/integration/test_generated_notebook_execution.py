@@ -1,4 +1,4 @@
-"""Execute actual normal-composition artifacts and all four negative controls."""
+"""Execute actual normal-composition artifacts and the five negative controls."""
 
 import json
 import os
@@ -72,7 +72,7 @@ def test_generated_graphs_and_negative_controls(tmp_path):
     assert report["passed"]
     assert not report["skipped"]
     assert len(report["cases"]) == 3
-    assert len(report["negative_controls"]) == 4
+    assert len(report["negative_controls"]) == 5
     for result in report["cases"]:
         original = Path(result["notebook_path"])
         nb = nbformat.read(original, as_version=4)
@@ -108,4 +108,9 @@ def test_generated_graphs_and_negative_controls(tmp_path):
         item["name"].endswith("actual_tool_executions") and not item["passed"]
         for item in controls["unreachable-tool"]["assertions"]
     )
+    missing = controls["missing-terminal-output"]
+    assert not missing["errors"]
+    checks = {item["name"]: item["passed"] for item in missing["assertions"]}
+    assert checks["billing:terminal"] and checks["billing:executed_nodes"]
+    assert not checks["billing:output_write:final_output"]
     assert controls["nontermination"]["timed_out"]

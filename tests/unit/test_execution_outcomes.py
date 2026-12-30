@@ -211,9 +211,49 @@ def outcome(evidence, **kwargs):
     )
 
 
+def test_missing_output_mutation_requires_an_opted_in_billing_case(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from run_generated_notebook_eval import MUTATIONS, applicable_mutations
+
+    assert applicable_mutations(DATASET) == MUTATIONS
+    old_spec = DATASET.model_dump(mode="json")
+    old_spec["cases"][0]["invocations"][0].pop("required_output_writes")
+    previous = ExecutionDataset.model_validate(old_spec)
+    assert set(applicable_mutations(previous)) == set(MUTATIONS) - {"missing-terminal-output"}
+
+
 def test_approved_dataset_and_independent_assertion_inventory():
     assert digest(DATASET.model_dump_json().encode()) == DATASET_SHA256
-    assert [len(required_assertions(case)) for case in DATASET.cases] == [34, 25, 51]
+    assert [len(required_assertions(case)) for case in DATASET.cases] == [35, 26, 51]
+
+
+@pytest.mark.parametrize(
+    ("control", "expected"),
+    [
+        ("omitted", "incomplete"),
+        ("failed", "failed"),
+        ("passing", "passed"),
+        ("stale", "incomplete"),
+    ],
+)
+def test_required_terminal_output_is_bound_to_the_evaluated_candidate(
+    evidence, control, expected
+):
+    assert evidence["case"].invocations[0].required_output_writes == ["final_output"]
+    result = evidence["result"]
+    write = next(
+        item for item in result.assertions if item.name == "billing:output_write:final_output"
+    )
+    if control == "omitted":
+        result.assertions.remove(write)
+    if control == "failed":
+        write.passed = False
+        result.status = "failed"
+        result.observations[0]["phase"] = "graph_invocation_started"
+    if control == "stale":
+        result.candidate_sha256 = "e" * 64
+
+    assert outcome(evidence).generated_execution.result == expected
 
 
 def test_scoped_pass_round_trip_prose_and_api(evidence):

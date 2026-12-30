@@ -20,7 +20,7 @@ The selected output directory may be unignored. Only that subtree is excluded
 from the final Git status check; the initial clean-tree check, source hashes and
 committed diff still protect provenance.
 
-This executes the three canonical fixture-generated artifacts and all four
+This executes the three canonical fixture-generated artifacts and all five
 negative controls. Custom prompts, notebooks and datasets cannot obtain approved
 qualification. The command exits nonzero for a required behavioral failure,
 unavailable/incomplete qualification, unsupported configuration or export failure.
@@ -162,7 +162,8 @@ derived execution notebook, executed notebook, process log and JSON receipt.
 The runner writes report.json and summary.md. It requires a new empty output
 directory inside the shared trusted output root and rejects traversal or reuse
 of existing evidence. It exits nonzero for required-case failure, missing
-execution, setup failure, an undetected mutation, or skipped negative controls.
+execution, setup failure, an undetected mutation, or skipped negative controls
+(other than the non-qualifying custom-dataset opt-out for `missing-terminal-output`).
 There are no uploads. The historical release evaluator remains unchanged.
 
 ## Isolation guarantees and limits
@@ -193,12 +194,16 @@ The child keeps the current user's OS filesystem privileges. This is **not a
 security sandbox for arbitrary or malicious code** and must not be offered as a
 production user-notebook executor. Docker is not required for trusted fixtures.
 
-The four negative controls break graph construction, change a valid route,
-bypass the tool executor, and loop inside a real graph node. Detection requires
+The five negative controls break graph construction, change a valid route,
+bypass the tool executor, loop inside a real graph node, and remove the
+billing node's required output write while preserving successful terminal
+routing. Detection requires
 the clean candidate to pass, the mutation to be applied, cleanup to complete,
 and the corresponding named behavioral failure or classified runtime/timeout
 failure to appear. An unrelated import, generation or isolation error cannot
-count as detecting the mutation.
+count as detecting the mutation. A non-qualifying custom dataset omits the
+missing-output control when its billing invocation does not require that
+write. Canonical qualification requires all five controls.
 
 ## Composer extension behavior
 

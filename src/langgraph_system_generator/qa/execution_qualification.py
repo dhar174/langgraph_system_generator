@@ -22,8 +22,8 @@ from langgraph_system_generator.qa.execution_models import (
     ExecutionResult,
 )
 
-EVALUATOR_VERSION = "trusted-fixture-qualification-v1"
-DATASET_SHA256 = "600eaf4fed1f76128e4db8feaecbcad7340b6b8c5a56c256763590d5523e2805"
+EVALUATOR_VERSION = "trusted-fixture-qualification-v2"
+DATASET_SHA256 = "244104e91d7edbeffc9f5a6e205a8f97b5368d8a1b43a21bf8c23286e640877d"
 _ADMISSION = object()
 _SUPERVISION = object()
 LIMITATIONS = [
@@ -59,6 +59,7 @@ def required_assertions(case: ExecutionCase) -> set[str]:
             else {"no_runtime_error", "executed_nodes", "terminal"}
         )
         checks.update("state:" + key for key in invocation.expected_state)
+        checks.update("output_write:" + key for key in invocation.required_output_writes)
         if invocation.retained_text:
             checks.add("retained_thread_context")
         if invocation.absent_text:

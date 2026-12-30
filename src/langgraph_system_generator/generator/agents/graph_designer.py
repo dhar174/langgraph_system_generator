@@ -13,6 +13,12 @@ from pydantic import ValidationError
 
 from langgraph_system_generator.generator.agents._llm import build_chat_llm
 from langgraph_system_generator.generator.intent import GenerationIntent
+from langgraph_system_generator.generator.runtime_objective import (
+    RuntimeObjectiveAdmission,
+    RuntimeOutputPlan,
+    check_runtime_objective,
+    declared_runtime_kind,
+)
 from langgraph_system_generator.generator.graph_design_registry import (
     GraphDesignRegistration,
     GraphDesignRegistry,
@@ -20,7 +26,9 @@ from langgraph_system_generator.generator.graph_design_registry import (
     domain_terms_for_constraints,
     get_graph_design_registry,
     graph_design_issue_messages,
+    normalize_executable_graph_result,
     normalize_graph_design,
+    reachable_nodes_for,
     validate_graph_design,
 )
 from langgraph_system_generator.generator.graph_sentinels import (
@@ -124,6 +132,14 @@ class GraphDesigner:
                 f"Supported exit shapes: {registration.supported_exit_shapes}\n"
                 f"Composition strategy: {registration.composition_strategy}\n"
                 f"Cycles allowed: {registration.cycles_allowed}\n\n"
+                "Use the intake objective, inputs and outputs to design the runtime workflow. "
+                "The architecture rationale may explain the pattern, but it may not change the task. "
+                "Declare runtime_kind based on what this graph will do when invoked. Use "
+                "notebook_authoring only for a graph that itself generates notebooks. If unclear, "
+                "use unknown. For a known intake runtime, identify its primary result as "
+                "runtime_output with kind application_result or notebook_artifact, an exact "
+                "declared state_field and a reachable producer_node. Notebook exports or reports "
+                "that are incidental to an application are not its primary result.\n\n"
                 "For the workflow, specify:\n"
                 "1. state_schema: TypedDict fields needed for the workflow\n"
                 "2. nodes: List of node specs with name, purpose, role, domain_terms, and required_tools\n"
@@ -167,6 +183,9 @@ class GraphDesigner:
                 "Omit execution_examples when there is no such pair of routes.\n\n"
                 "Return a JSON object with this structure:\n"
                 "{\n"
+                '  "runtime_kind": "application|notebook_authoring|unknown",\n'
+                '  "runtime_output": {"kind": "application_result|notebook_artifact", '
+                '"state_field": "result_field", "producer_node": "node_name"},\n'
                 '  "state_schema": {"field_name": "description"},\n'
                 '  "nodes": [{"name": "node_name", "purpose": "description", '
                 '"role": "router|worker|direct_specialist|tool_executor", '
@@ -213,7 +232,7 @@ class GraphDesigner:
                 f"Selected Patterns: primary={selected_patterns.get('primary', architecture_type)}, "
                 f"secondary={secondary_patterns}\n\n"
                 f"Requirements:\n{constraints_text}\n\n"
-                f"Intake intent (advisory): {generation_intent.model_dump_json() if generation_intent else 'not available'}\n\n"
+                f"Intake intent (deliverable and runtime objective): {generation_intent.model_dump_json() if generation_intent else 'not available'}\n\n"
                 "Design the workflow graph."
                 + advisory_prompt(stage_context)
             )
@@ -257,14 +276,21 @@ class GraphDesigner:
                     constraints,
                     fallback_reason=fallback_reason,
                     live_issues=live_issues,
+                    generation_intent=generation_intent,
                 )
+            executable_result = normalize_executable_graph_result(live_result)
+            admission, runtime_output = self._admit_runtime_output(
+                generation_intent, payload, executable_result
+            )
             result = self._finalize_result(
-                live_result,
+                executable_result,
                 registration,
                 fallback_used=False,
                 fallback_reason=None,
                 validation_issues=live_issues,
             )
+            result.feedback.runtime_objective_admission = admission
+            result.feedback.runtime_output_plan = runtime_output
             if isinstance(payload, dict):
                 result.feedback.concerns = parse_concerns(payload.get("concerns"))
             return result
@@ -289,7 +315,50 @@ class GraphDesigner:
                 constraints,
                 fallback_reason=fallback_reason,
                 live_issues=live_issues,
+                generation_intent=generation_intent,
             )
+
+    @staticmethod
+    def _admit_runtime_output(
+        intent: GenerationIntent | None, payload: Any, design: GraphDesignResult,
+    ) -> tuple[RuntimeObjectiveAdmission | None, RuntimeOutputPlan | None]:
+        """Validate the plan references without asserting that the code will realize them."""
+        declaration = declared_runtime_kind(
+            payload.get("runtime_kind") if isinstance(payload, dict) else None
+        )
+        if intent is None or intent.runtime_kind == "unknown":
+            return check_runtime_objective(intent, declaration, stage="graph_design"), None
+
+        try:
+            raw_output = payload.get("runtime_output") if isinstance(payload, dict) else None
+            output = RuntimeOutputPlan.model_validate(raw_output)
+        except ValidationError:
+            output = None
+        executable_design = normalize_executable_graph_result(design)
+        if (
+            output is None
+            or output.state_field not in executable_design.state_schema
+            or output.producer_node not in reachable_nodes_for(executable_design)
+        ):
+            raise GenerationError(
+                "The proposed graph did not identify a primary runtime output and its reachable producer.",
+                code="runtime_objective_unverified",
+                phase="graph_design",
+                hint="Clarify the main result the workflow should produce and retry.",
+                details={"intent_id": intent.intent_id, "expected_runtime_kind": intent.runtime_kind},
+                status_code=422,
+            )
+        if declaration != "unknown" and declaration != output.runtime_kind:
+            raise GenerationError(
+                "The proposed primary output conflicts with the graph's own runtime declaration.",
+                code="runtime_output_contract_conflict",
+                phase="graph_design",
+                hint="Clarify the workflow's primary result and retry.",
+                details={"intent_id": intent.intent_id, "declared_runtime_kind": declaration,
+                         "output_runtime_kind": output.runtime_kind},
+                status_code=422,
+            )
+        return check_runtime_objective(intent, output.runtime_kind, stage="graph_design"), output
 
     def _registration_for(self, architecture_type: str) -> GraphDesignRegistration:
         """Return the registry entry for the selected architecture."""
@@ -352,6 +421,7 @@ class GraphDesigner:
         *,
         fallback_reason: str,
         live_issues: List[Any],
+        generation_intent: GenerationIntent | None = None,
     ) -> GraphDesignResult:
         """Build, validate, and return the deterministic fallback graph design."""
 
@@ -388,17 +458,24 @@ class GraphDesigner:
                 status_code=500,
             )
 
+        fallback_executable = normalize_executable_graph_result(fallback_result)
+        # The generic fallback cannot borrow a rejected proposal's output plan.
+        admission, _ = self._admit_runtime_output(
+            generation_intent, {}, fallback_executable
+        )
         warnings = [
             f"Recovered using deterministic {registration.architecture_id} fallback."
         ]
-        return self._finalize_result(
-            fallback_result,
+        result = self._finalize_result(
+            fallback_executable,
             registration,
             fallback_used=True,
             fallback_reason=fallback_reason,
             validation_issues=[*live_issues, *fallback_issues],
             warnings=warnings,
         )
+        result.feedback.runtime_objective_admission = admission
+        return result
 
     @staticmethod
     def _has_blocking_issues(validation_issues: List[Any]) -> bool:

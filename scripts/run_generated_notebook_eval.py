@@ -36,9 +36,26 @@ DEFAULT_DATASET = REPO_ROOT / "tests/evaluation/generated_notebook_cases.json"
 MUTATIONS = {
     "runtime-failure": "support-router-v1",
     "wrong-route": "support-router-v1",
+    "missing-terminal-output": "support-router-v1",
     "unreachable-tool": "chatbot-tool-v1",
     "nontermination": "support-router-v1",
 }
+
+
+def applicable_mutations(dataset: ExecutionDataset) -> dict[str, str]:
+    """Use the new negative control only when the selected case requires its write."""
+    selected = dict(MUTATIONS)
+    support = next(
+        (case for case in dataset.cases if case.fixture == "support-router-v1"),
+        None,
+    )
+    if support is None or not any(
+        invocation.id == "billing"
+        and "final_output" in invocation.required_output_writes
+        for invocation in support.invocations
+    ):
+        selected.pop("missing-terminal-output")
+    return selected
 
 
 def mutation_detected(clean: ExecutionResult, mutant: ExecutionResult) -> bool:
@@ -61,6 +78,15 @@ def mutation_detected(clean: ExecutionResult, mutant: ExecutionResult) -> bool:
         )
     if mutant.mutation == "wrong-route":
         return not mutant.errors and "billing:executed_nodes" in failed
+    if mutant.mutation == "missing-terminal-output":
+        passed = {item.name for item in mutant.assertions if item.passed}
+        return (
+            not mutant.errors
+            and "billing:output_write:final_output" in failed
+            and failed
+            <= {"billing:state:final_output", "billing:output_write:final_output"}
+            and {"billing:terminal", "billing:executed_nodes"} <= passed
+        )
     if mutant.mutation == "unreachable-tool":
         return not mutant.errors and "tool-turn:actual_tool_executions" in failed
     if mutant.mutation == "nontermination":
@@ -365,9 +391,9 @@ def source_provenance(*, output: Path | None = None) -> dict:
     """
     diff = git_output("diff", "HEAD")
     source_files = {
-        str(path.relative_to(REPO_ROOT))
-        .replace("\\", "/"): hashlib.sha256(path.read_bytes())
-        .hexdigest()
+        str(path.relative_to(REPO_ROOT)).replace("\\", "/"): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
         for source in [
             REPO_ROOT / "src",
             REPO_ROOT / "scripts",
@@ -411,8 +437,9 @@ def run(
             raise ValueError("Qualification requires negative controls")
     clean = [run_case(case, root, provenance) for case in dataset.cases]
     controls = []
+    selected_mutations = applicable_mutations(dataset) if mutations else {}
     if mutations:
-        for mutation, fixture in MUTATIONS.items():
+        for mutation, fixture in selected_mutations.items():
             case = next(case for case in dataset.cases if case.fixture == fixture)
             clean_result = next(result for result in clean if result.case_id == case.id)
             result = run_case(case, root, provenance, mutation)
@@ -463,7 +490,13 @@ def run(
         ).hexdigest(),
         "cases": [item.model_dump(mode="json") for item in clean],
         "negative_controls": controls,
-        "skipped": [] if mutations else ["negative controls"],
+        "skipped": [
+            f"{mutation}: selected fixture does not require the output write"
+            for mutation in MUTATIONS
+            if mutation not in selected_mutations
+        ]
+        if mutations
+        else ["negative controls"],
         "upload": "disabled",
     }
     if qualify_outcomes:

@@ -2,9 +2,9 @@
 
 The intake stage produces an optional `generation_intent` snapshot alongside the
 existing `constraints` and `requirements_feedback`. It records the deliverable
-and the intended behavior of the generated application separately. It is advisory:
-it does not prove the application works, change generation outcomes, select an
-architecture, or introduce a new acceptance gate.
+and the intended behavior of the generated application separately. Its
+free-text interpretation remains advisory. A narrow admission check compares
+the runtime category declared by the selector and designer with intake.
 
 The schema is `1.0`. A stable `intent_id` identifies the normalized snapshot.
 It includes an artifact kind, a runtime classification and objective, inputs,
@@ -46,6 +46,36 @@ contract and should be handled accordingly. The transient in-graph sidecar
 sanitizes recognized credential patterns, but it must not be treated as a
 secret store or as a replacement for access controls.
 
-This contract is a foundation for later intent admission and implementation
-strategy work. It does not itself prevent an incorrect generated design or
-execute the notebook. Validate those properties separately.
+## Runtime objective admission
+
+
+The model proposes a primary runtime output for a known intake category after
+the graph topology is validated. The proposal names a declared state field and
+a producer node reachable from the graph entry. It distinguishes an
+application result from a notebook produced by an authoring workflow.
+A missing or invalid proposal raises `GenerationError` with `status_code=422`
+and `code="runtime_objective_unverified"` before tooling or composition
+(`cli` `--mode stub` skips admission via `_build_stub_result`). Surface mapping:
+
+- Sync `POST /generate` returns HTTP `422` with the error payload in `detail`.
+- `POST /generate-async` returns HTTP `200`, and ephemeral `GET /stream/{job_id}`
+  emits an SSE `error` event with `code` and `details.status_code=422`.
+- Durable jobs treat `422` as a permanent `FAILED` outcome without retries (per
+  `docs/durable-worker.md`, matching `required_tool_graph_invalid`) and emit
+  sanitized `code="generation_failed"`.
+- The CLI prints the message and hint to stdout (without `code`) and exits `1`.
+
+A model's runtime label alone cannot admit the graph. A missing contract on a
+fallback design is also unverified for a known runtime. When `intent` is present
+with `runtime_kind != "unknown"` and the proposal is valid, a disagreement
+between its own runtime declaration and output kind raises `GenerationError`
+with `status_code=422` and `code="runtime_output_contract_conflict"`. A
+request-scoped architecture override still chooses the pattern.
+
+Intake and stage classifications are interpretations. Even when the
+objective fact quotes the user, the separate category may be inferred.
+Feedback records category agreement, disagreement or missing evidence as
+`not_evaluated` for semantic correspondence. The validated output
+references are retained in workflow design and graph-design feedback.
+A reference to a reachable producer does not establish that its generated
+code writes the field, or that the resulting value satisfies the user.
