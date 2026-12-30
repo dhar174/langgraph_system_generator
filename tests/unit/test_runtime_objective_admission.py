@@ -426,24 +426,25 @@ def _outer_graph(monkeypatch, tmp_path):
     from langgraph_system_generator.generator import graph as generator_graph
 
     intake = _state(BUDGET)
-    monkeypatch.setattr(
-        generator_graph,
-        "intake_node",
-        AsyncMock(
-            return_value={
-                "generation_intent": intake["generation_intent"],
-                "constraints": intake["constraints"],
-            }
-        ),
-    )
-    monkeypatch.setattr(
-        generator_graph, "rag_retrieval_node", AsyncMock(return_value={})
-    )
-    monkeypatch.setattr(
-        generator_graph, "context_pack_node", AsyncMock(return_value={})
-    )
     forbidden = AsyncMock(side_effect=AssertionError("Tool planning must not run"))
-    monkeypatch.setattr(generator_graph, "tooling_plan_node", forbidden)
+
+    # LangGraph inspects node signatures. Python 3.10 fails to inspect a bare AsyncMock.
+    async def fake_intake(_state):
+        return {
+            "generation_intent": intake["generation_intent"],
+            "constraints": intake["constraints"],
+        }
+
+    async def no_updates(_state):
+        return {}
+
+    async def unexpected_tooling(state):
+        return await forbidden(state)
+
+    monkeypatch.setattr(generator_graph, "intake_node", fake_intake)
+    monkeypatch.setattr(generator_graph, "rag_retrieval_node", no_updates)
+    monkeypatch.setattr(generator_graph, "context_pack_node", no_updates)
+    monkeypatch.setattr(generator_graph, "tooling_plan_node", unexpected_tooling)
     monkeypatch.setenv("BASE_OUTPUT_DIR", str(tmp_path))
     _script(monkeypatch, architecture_selector, SELECTION)
     _script(
