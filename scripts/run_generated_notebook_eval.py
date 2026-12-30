@@ -46,9 +46,10 @@ def applicable_mutations(dataset: ExecutionDataset) -> dict[str, str]:
     """Use the new negative control only when the selected case requires its write."""
     selected = dict(MUTATIONS)
     support = next(
-        case for case in dataset.cases if case.fixture == "support-router-v1"
+        (case for case in dataset.cases if case.fixture == "support-router-v1"),
+        None,
     )
-    if not any(
+    if support is None or not any(
         invocation.id == "billing"
         and "final_output" in invocation.required_output_writes
         for invocation in support.invocations

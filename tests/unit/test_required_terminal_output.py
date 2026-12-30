@@ -124,6 +124,8 @@ def test_message_only_workflow_can_finish_without_an_output_write_contract():
         {"expected_error": "ValueError"},
         {"required_output_writes": ["final_output", "final_output"]},
         {"required_output_writes": [""]},
+        {"required_output_writes": ["final_output\n"]},
+        {"required_output_writes": [" final_output"]},
     ],
 )
 def test_invalid_terminal_output_expectations_are_rejected(opts):
@@ -132,3 +134,101 @@ def test_invalid_terminal_output_expectations_are_rejected(opts):
     )
     with pytest.raises(ValidationError):
         ExecutionCase.model_validate(case)
+
+
+@pytest.mark.parametrize("clear_value", [None, "   "])
+def test_mid_invocation_clear_fails_required_output_write(clear_value):
+    def draft(_state):
+        return {"final_output": "draft"}
+
+    def erase(_state):
+        return {"final_output": clear_value}
+
+    workflow = StateGraph(WorkflowState)
+    workflow.add_node("draft", draft)
+    workflow.add_node("erase", erase)
+    workflow.add_edge(START, "draft")
+    workflow.add_edge("draft", "erase")
+    workflow.add_edge("erase", END)
+    namespace = {
+        "graph": workflow.compile(checkpointer=InMemorySaver()),
+        "CANONICAL_GRAPH_SPEC": {"nodes": [{"name": "draft"}, {"name": "erase"}]},
+        "RUN_INTERACTIVE_LOOP": False,
+    }
+    case = _case(
+        {
+            "id": "overwrite",
+            "text": "go",
+            "expected_nodes": ["draft", "erase"],
+            "required_output_writes": ["final_output"],
+        }
+    )
+    result = probe(namespace, case)["assertions"]
+    checks = {item["name"]: item for item in result}
+    assert checks["overwrite:terminal"]["passed"]
+    assert not checks["overwrite:output_write:final_output"]["passed"]
+    assert "written=True" in checks["overwrite:output_write:final_output"]["detail"]
+
+
+def test_missing_output_mutation_detection_rejects_unrelated_failure(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from langgraph_system_generator.qa.execution_models import (
+        AssertionResult,
+        ExecutionResult,
+    )
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    from run_generated_notebook_eval import applicable_mutations, mutation_detected
+
+    assert "missing-terminal-output" not in applicable_mutations(
+        SimpleNamespace(cases=[])
+    )
+    clean = ExecutionResult(
+        case_id="support-router",
+        fixture="support-router-v1",
+        status="passed",
+        cleanup_verified=True,
+        generator_revision="c" * 40,
+        source_dirty=False,
+        source_diff_sha256="d" * 64,
+        source_tree_sha256="e" * 64,
+        source_files_sha256={"src/example.py": "f" * 64},
+        notebook_path="notebook.ipynb",
+        notebook_sha256="1" * 64,
+        candidate_sha256="a" * 64,
+        original_candidate_sha256="a" * 64,
+        executed=["LangGraph"],
+        observations=[{"invocation": "billing", "nodes": ["router", "billing"]}],
+        assertions=[AssertionResult(name="billing:terminal", passed=True)],
+    )
+    expected_mutant = ExecutionResult(
+        case_id="support-router",
+        fixture="support-router-v1",
+        mutation="missing-terminal-output",
+        mutation_applied=True,
+        status="failed",
+        cleanup_verified=True,
+        generator_revision="c" * 40,
+        source_dirty=False,
+        source_diff_sha256="d" * 64,
+        candidate_sha256="b" * 64,
+        original_candidate_sha256="a" * 64,
+        assertions=[
+            AssertionResult(name="billing:terminal", passed=True),
+            AssertionResult(name="billing:executed_nodes", passed=True),
+            AssertionResult(name="billing:state:final_output", passed=False),
+            AssertionResult(name="billing:output_write:final_output", passed=False),
+        ],
+    )
+    assert mutation_detected(clean, expected_mutant)
+    mutant = expected_mutant.model_copy(
+        update={
+            "assertions": [
+                *expected_mutant.assertions,
+                AssertionResult(name="technical:executed_nodes", passed=False),
+            ]
+        }
+    )
+    assert not mutation_detected(clean, mutant)

@@ -785,7 +785,7 @@ def _adjacency_map(
     return adjacency
 
 
-def _reachable_nodes(result: GraphDesignResult) -> set[str]:
+def reachable_nodes_for(result: GraphDesignResult) -> set[str]:
     """Return node ids reachable from the entry point."""
 
     if not result.entry_point:
@@ -806,6 +806,9 @@ def _reachable_nodes(result: GraphDesignResult) -> set[str]:
             if target not in seen:
                 queue.append(target)
     return seen
+
+
+_reachable_nodes = reachable_nodes_for
 
 
 def terminal_nodes_for(result: GraphDesignResult) -> list[str]:

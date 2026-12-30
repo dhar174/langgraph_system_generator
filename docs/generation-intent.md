@@ -53,14 +53,24 @@ The model proposes a primary runtime output for a known intake category after
 the graph topology is validated. The proposal names a declared state field and
 a producer node reachable from the graph entry. It distinguishes an
 application result from a notebook produced by an authoring workflow.
-A missing or invalid proposal produces HTTP 422 and
-`runtime_objective_unverified` before tooling or composition. A model's
-runtime label alone cannot admit the graph.
+A missing or invalid proposal raises `GenerationError` with `status_code=422`
+and `code="runtime_objective_unverified"` before tooling or composition
+(`cli` `--mode stub` skips admission via `_build_stub_result`). Surface mapping:
 
-A missing contract on a fallback design is also unverified for a known
-runtime. For a valid proposal, a disagreement between its own runtime
-declaration and output kind produces `runtime_output_contract_conflict`.
-A request-scoped architecture override still chooses the pattern.
+- Sync `POST /generate` returns HTTP `422` with the error payload in `detail`.
+- `POST /generate-async` returns HTTP `200`, and ephemeral `GET /stream/{job_id}`
+  emits an SSE `error` event with `code` and `details.status_code=422`.
+- Durable jobs treat `422` as a permanent `FAILED` outcome without retries (per
+  `docs/durable-worker.md`, matching `required_tool_graph_invalid`) and emit
+  sanitized `code="generation_failed"`.
+- The CLI prints the message and hint to stdout (without `code`) and exits `1`.
+
+A model's runtime label alone cannot admit the graph. A missing contract on a
+fallback design is also unverified for a known runtime. When `intent` is present
+with `runtime_kind != "unknown"` and the proposal is valid, a disagreement
+between its own runtime declaration and output kind raises `GenerationError`
+with `status_code=422` and `code="runtime_output_contract_conflict"`. A
+request-scoped architecture override still chooses the pattern.
 
 Intake and stage classifications are interpretations. Even when the
 objective fact quotes the user, the separate category may be inferred.

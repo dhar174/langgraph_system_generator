@@ -20,7 +20,7 @@ The selected output directory may be unignored. Only that subtree is excluded
 from the final Git status check; the initial clean-tree check, source hashes and
 committed diff still protect provenance.
 
-This executes the three canonical fixture-generated artifacts and all four
+This executes the three canonical fixture-generated artifacts and all five
 negative controls. Custom prompts, notebooks and datasets cannot obtain approved
 qualification. The command exits nonzero for a required behavioral failure,
 unavailable/incomplete qualification, unsupported configuration or export failure.
@@ -162,7 +162,8 @@ derived execution notebook, executed notebook, process log and JSON receipt.
 The runner writes report.json and summary.md. It requires a new empty output
 directory inside the shared trusted output root and rejects traversal or reuse
 of existing evidence. It exits nonzero for required-case failure, missing
-execution, setup failure, an undetected mutation, or skipped negative controls.
+execution, setup failure, an undetected mutation, or skipped negative controls
+(other than the non-qualifying custom-dataset opt-out for `missing-terminal-output`).
 There are no uploads. The historical release evaluator remains unchanged.
 
 ## Isolation guarantees and limits

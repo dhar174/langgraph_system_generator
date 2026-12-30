@@ -171,6 +171,7 @@ def probe(
                     and not snapshot.next
                     and key in written_fields
                     and _has_output_value(final.get(key)),
+                    f"written={key in written_fields}, pending={list(snapshot.next)}, error={error}, final={plain(final.get(key))}",
                 )
         messages = final.get("messages", [])
         history = "\n".join(str(message.content) for message in messages)

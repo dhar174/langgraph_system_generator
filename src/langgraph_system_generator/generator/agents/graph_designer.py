@@ -22,12 +22,13 @@ from langgraph_system_generator.generator.runtime_objective import (
 from langgraph_system_generator.generator.graph_design_registry import (
     GraphDesignRegistration,
     GraphDesignRegistry,
-    _reachable_nodes,
     build_graph_exports,
     domain_terms_for_constraints,
     get_graph_design_registry,
     graph_design_issue_messages,
+    normalize_executable_graph_result,
     normalize_graph_design,
+    reachable_nodes_for,
     validate_graph_design,
 )
 from langgraph_system_generator.generator.graph_sentinels import (
@@ -277,11 +278,12 @@ class GraphDesigner:
                     live_issues=live_issues,
                     generation_intent=generation_intent,
                 )
+            executable_result = normalize_executable_graph_result(live_result)
             admission, runtime_output = self._admit_runtime_output(
-                generation_intent, payload, live_result
+                generation_intent, payload, executable_result
             )
             result = self._finalize_result(
-                live_result,
+                executable_result,
                 registration,
                 fallback_used=False,
                 fallback_reason=None,
@@ -332,10 +334,11 @@ class GraphDesigner:
             output = RuntimeOutputPlan.model_validate(raw_output)
         except ValidationError:
             output = None
+        executable_design = normalize_executable_graph_result(design)
         if (
             output is None
-            or output.state_field not in design.state_schema
-            or output.producer_node not in _reachable_nodes(design)
+            or output.state_field not in executable_design.state_schema
+            or output.producer_node not in reachable_nodes_for(executable_design)
         ):
             raise GenerationError(
                 "The proposed graph did not identify a primary runtime output and its reachable producer.",
@@ -455,19 +458,24 @@ class GraphDesigner:
                 status_code=500,
             )
 
+        fallback_executable = normalize_executable_graph_result(fallback_result)
         # The generic fallback cannot borrow a rejected proposal's output plan.
-        self._admit_runtime_output(generation_intent, {}, fallback_result)
+        admission, _ = self._admit_runtime_output(
+            generation_intent, {}, fallback_executable
+        )
         warnings = [
             f"Recovered using deterministic {registration.architecture_id} fallback."
         ]
-        return self._finalize_result(
-            fallback_result,
+        result = self._finalize_result(
+            fallback_executable,
             registration,
             fallback_used=True,
             fallback_reason=fallback_reason,
             validation_issues=[*live_issues, *fallback_issues],
             warnings=warnings,
         )
+        result.feedback.runtime_objective_admission = admission
+        return result
 
     @staticmethod
     def _has_blocking_issues(validation_issues: List[Any]) -> bool:

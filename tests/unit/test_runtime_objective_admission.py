@@ -362,7 +362,7 @@ async def test_unbound_graph_output_is_not_admitted(monkeypatch, change):
     declaration = {
         **BUDGET_META_DESIGN["runtime_output"],
         **change,
-        "kind": "application_result",
+        "kind": "notebook_artifact",
     }
     _script(
         monkeypatch,
@@ -493,6 +493,137 @@ def test_cli_exits_before_artifact_creation(_outer_graph, tmp_path, capsys):
 
 
 @pytest.mark.asyncio
+async def test_reverse_contract_conflict_is_rejected(monkeypatch):
+    design = {
+        **BUDGET_META_DESIGN,
+        "runtime_kind": "notebook_authoring",
+        "runtime_output": {
+            **BUDGET_META_DESIGN["runtime_output"],
+            "kind": "application_result",
+        },
+    }
+    _script(monkeypatch, graph_designer, design)
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    with pytest.raises(GenerationError) as raised:
+        await nodes.graph_design_node(state)
+    assert raised.value.code == "runtime_output_contract_conflict"
+    assert raised.value.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_dropped_direct_edge", [False, True])
+async def test_unreachable_producer_node_is_rejected(
+    monkeypatch, via_dropped_direct_edge
+):
+    edges = [{"from": "notebook_creator", "to": "workflow_terminal"}]
+    if via_dropped_direct_edge:
+        # request_router has conditional_edges; normalize_executable_graph_result drops
+        # direct edges from routed sources before exporting schema/Mermaid.
+        edges.append({"from": "request_router", "to": "phantom_producer"})
+    design = {
+        **BUDGET_META_DESIGN,
+        "nodes": [
+            *BUDGET_META_DESIGN["nodes"],
+            {
+                "name": "phantom_producer",
+                "purpose": "Declared node unreachable in executable graph",
+                "role": "worker",
+            },
+        ],
+        "edges": edges,
+        "runtime_kind": "application",
+        "runtime_output": {
+            "kind": "application_result",
+            "state_field": "response",
+            "producer_node": "phantom_producer",
+        },
+    }
+    _script(monkeypatch, graph_designer, design)
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    with pytest.raises(GenerationError) as raised:
+        await nodes.graph_design_node(state)
+    assert raised.value.code == "runtime_objective_unverified"
+    assert raised.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_executable_edges_stay_aligned_with_exports_after_admission(monkeypatch):
+    design = {
+        **BUDGET_META_DESIGN,
+        "edges": [
+            *BUDGET_META_DESIGN["edges"],
+            {"from": "request_router", "to": "notebook_creator"},
+        ],
+    }
+    _script(monkeypatch, graph_designer, design)
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    result = await nodes.graph_design_node(state)
+    assert result["workflow_design"]["edges"] == result["graph_exports"].schema["edges"]
+    assert all(
+        edge["from"] != "request_router" for edge in result["workflow_design"]["edges"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_runtime_output_plan_strips_whitespace(monkeypatch):
+    design = {
+        **BUDGET_META_DESIGN,
+        "runtime_kind": "application",
+        "runtime_output": {
+            "kind": "application_result",
+            "state_field": " response ",
+            "producer_node": " notebook_creator ",
+        },
+    }
+    _script(monkeypatch, graph_designer, design)
+    state = _state(BUDGET, override="router")
+    state.update(await nodes.architecture_selection_node(state))
+    result = await nodes.graph_design_node(state)
+    assert result["workflow_design"]["runtime_output"] == {
+        "kind": "application_result",
+        "state_field": "response",
+        "producer_node": "notebook_creator",
+    }
+
+    blank = {
+        **design,
+        "runtime_output": {
+            "kind": "application_result",
+            "state_field": "   ",
+            "producer_node": "notebook_creator",
+        },
+    }
+    _script(monkeypatch, graph_designer, blank)
+    with pytest.raises(GenerationError) as raised:
+        await nodes.graph_design_node(state)
+    assert raised.value.code == "runtime_objective_unverified"
+
+
+@pytest.mark.asyncio
+async def test_direct_graph_designer_fallback_preserves_unknown_intent_admission(
+    monkeypatch,
+):
+    _script(monkeypatch, graph_designer, {"not": "a valid graph"})
+    designer = graph_designer.GraphDesigner()
+    state = _state("Help me figure out what to build.")
+    assert state["generation_intent"].runtime_kind == "unknown"
+    result = await designer.design_workflow(
+        {"architecture_type": "router", "selected_patterns": {"primary": "router"}},
+        state["constraints"],
+        generation_intent=state["generation_intent"],
+    )
+    assert result.feedback.fallback_used is True
+    admission = result.feedback.runtime_objective_admission
+    assert admission is not None
+    assert admission.status == "not_evaluated"
+    assert admission.reason == "intake_runtime_unknown"
+    assert admission.stage == "graph_design"
+
+
+@pytest.mark.asyncio
 async def test_api_returns_admission_conflict(_outer_graph, monkeypatch, tmp_path):
     import httpx
 
@@ -519,3 +650,117 @@ async def test_api_returns_admission_conflict(_outer_graph, monkeypatch, tmp_pat
     assert error["code"] == "runtime_objective_unverified"
     assert error["phase"] == "graph_design"
     assert error["details"]["generation_outcome"]["pipeline"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("design_override", "expected_code"),
+    [
+        (
+            {
+                k: v
+                for k, v in BUDGET_META_DESIGN.items()
+                if k not in {"runtime_kind", "runtime_output"}
+            },
+            "runtime_objective_unverified",
+        ),
+        (
+            {**BUDGET_META_DESIGN, "runtime_kind": "application"},
+            "runtime_output_contract_conflict",
+        ),
+    ],
+)
+async def test_admission_errors_across_sync_sse_and_package(
+    _outer_graph, monkeypatch, tmp_path, design_override, expected_code
+):
+    import httpx
+
+    from langgraph_system_generator.api import server
+    from langgraph_system_generator.cli import generate_artifacts
+
+    _script(monkeypatch, graph_designer, design_override)
+
+    # Package API
+    with pytest.raises(GenerationError) as raised:
+        await generate_artifacts(
+            BUDGET, output_dir=tmp_path, mode="live", formats=["ipynb"]
+        )
+    assert raised.value.code == expected_code
+    assert raised.value.status_code == 422
+    assert raised.value.phase == "graph_design"
+
+    # Sync FastAPI + Ephemeral SSE
+    monkeypatch.setattr(server, "_BASE_OUTPUT", tmp_path)
+    monkeypatch.setattr(server, "_shutting_down", False)
+    monkeypatch.setattr(server, "_hosted_access_enabled", lambda: True)
+    monkeypatch.setattr(server, "_durable_selected", lambda: False)
+    monkeypatch.setattr(server, "_async_generation_enabled", lambda: True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+    ) as client:
+        sync_resp = await client.post(
+            "/generate",
+            json={
+                "prompt": BUDGET,
+                "mode": "live",
+                "formats": ["ipynb"],
+                "output_dir": str(tmp_path),
+            },
+        )
+        assert sync_resp.status_code == 422
+        assert sync_resp.json()["detail"]["code"] == expected_code
+
+        start_resp = await client.post(
+            "/generate-async",
+            json={
+                "prompt": BUDGET,
+                "mode": "live",
+                "formats": ["ipynb"],
+                "output_dir": str(tmp_path),
+            },
+        )
+        assert start_resp.status_code == 200
+        stream_url = start_resp.json()["stream_url"]
+        async with client.stream("GET", stream_url) as sse_resp:
+            assert sse_resp.status_code == 200
+            body = (await sse_resp.aread()).decode("utf-8")
+    assert "event: error" in body
+    assert f'"code": "{expected_code}"' in body
+    assert '"status_code": 422' in body
+
+
+def test_cli_exits_on_contract_conflict(_outer_graph, monkeypatch, tmp_path, capsys):
+    from langgraph_system_generator.cli import main
+
+    _script(
+        monkeypatch,
+        graph_designer,
+        {**BUDGET_META_DESIGN, "runtime_kind": "application"},
+    )
+    assert main(["generate", BUDGET, "--mode", "live", "--output", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "ERROR: Failed to generate artifacts:" in out
+    assert "conflicts with the graph's own runtime declaration" in out
+
+
+def test_attempt_process_classifies_admission_422_as_permanent(monkeypatch):
+    import io
+    import sys
+
+    from langgraph_system_generator.jobs import attempt_process
+
+    async def fail_admission(_payload, _send):
+        raise GenerationError(
+            "Admission rejected",
+            code="runtime_output_contract_conflict",
+            phase="graph_design",
+            status_code=422,
+        )
+
+    channel = io.StringIO()
+    monkeypatch.setattr(attempt_process, "generate", fail_admission)
+    monkeypatch.setattr("sys.argv", ["attempt_process"])
+    monkeypatch.setattr(sys, "stdout", channel)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"{}\n")))
+    assert attempt_process.main() == 1
+    assert json.loads(channel.getvalue()) == {"kind": "error", "permanent": True}

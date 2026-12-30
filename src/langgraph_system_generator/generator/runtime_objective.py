@@ -65,7 +65,7 @@ def check_runtime_objective(
 class RuntimeOutputPlan(BaseModel):
     """A proposed graph output, with references to its state channel and writer."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 
     kind: Literal["application_result", "notebook_artifact"]
     state_field: str = Field(min_length=1, max_length=100)
